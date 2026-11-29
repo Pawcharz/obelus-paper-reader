@@ -92,6 +92,9 @@ input, select, textarea { font: inherit; border: 1px solid var(--line); border-r
 .input-layer { position: absolute; inset: 0; touch-action: none; cursor: crosshair; }
 .link-flash { position: absolute; z-index: 5; pointer-events: none; border: 2px solid #f76707; border-radius: 5px;
   background: #ffa94d55; animation: link-flash 1.6s ease-out forwards; }
+/* The part of a side note a side: link went to. */
+.side-flash { animation: side-flash 1.6s ease-out; border-radius: 4px; }
+@keyframes side-flash { 0%, 30%, 60% { background: #ffa94d77; } 15%, 45% { background: #ffa94d22; } 100% { background: transparent; } }
 @keyframes link-flash { 0% { opacity: 1; } 15% { opacity: 0.2; } 30% { opacity: 1; } 45% { opacity: 0.2; } 60% { opacity: 1; } 100% { opacity: 0; } }
 .note-outline { position: absolute; border: 1.5px solid var(--warm); border-radius: 4px; }
 .menu-text { flex-basis: 100%; white-space: pre-wrap; color: #1f3a93; padding: 2px 3px 5px; font-size: 13px; }
@@ -379,3 +382,27 @@ button.math-choice:hover { border-color: #2f5bd3; }
 .model-progress { display: inline-flex; align-items: center; gap: 6px; }
 .model-progress progress { width: 140px; }
 .warn-text { color: #c92a2a; }
+.rebuild-result { width: 640px; }
+.rebuild-result p { margin: 0; }
+.rebuild-result .rebuild-head { font-weight: 600; }
+.rebuild-list { margin: 0; padding-left: 18px; max-height: 34vh; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.rebuild-result .hint { font-size: 12px; overflow-wrap: anywhere; }
+/* Answers and comments an agent attached to a note or a mark. */
+.answer-badge { position: absolute; z-index: 7; min-width: 24px; height: 24px; padding: 0 5px; border-radius: 12px; border: 1px solid #7048e8; background: #f3f0ff; color: #5f3dc4; font-size: 12px; line-height: 20px; box-shadow: 0 1px 3px rgba(0,0,0,.18); touch-action: manipulation; }
+.answer-badge.on { background: #7048e8; color: #fff; }
+/* Has a longer answer in a side note: a double ring and a "+". */
+.answer-badge.longer { border: 3px double #7048e8; line-height: 16px; }
+.answer-badge .answer-more { font-weight: 700; margin-left: 1px; }
+.note-menu.answer-card { padding: 6px 30px 6px 8px; max-height: min(60vh, 440px); overflow-y: auto; border-color: #b197fc; }
+.answer-close { position: absolute; top: 3px; right: 3px; width: 24px; height: 24px; padding: 0; border: none; background: none; font-size: 16px; color: var(--muted); }
+.answer + .answer { border-top: 1px solid var(--line); margin-top: 6px; padding-top: 6px; }
+.answer-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.answer-by { color: #5f3dc4; font-size: 11px; }
+.answer-head button { padding: 1px 7px; font-size: 11px; }
+.answer-body { font-size: 13px; overflow-y: visible; }
+.answer-body > :first-child { margin-top: 3px; }
+.answer-body > :last-child { margin-bottom: 2px; }
+.answer-body p { margin: 0.4em 0; }
+.note-menu .menu-answers { max-height: 300px; overflow-y: auto; }
+.pane-answers { margin: 4px 0 2px 12px; padding: 3px 0 3px 8px; border-left: 2px solid #b197fc; }
+.quote-row.own { padding-left: 0; }

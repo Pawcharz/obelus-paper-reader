@@ -745,7 +745,10 @@ test('Accept and Dismiss on a suggested arrow inside a group can be tapped, not 
   await run.page.getByTestId('nav-map').click()
   const accept = run.page.getByTestId('edge-accept')
   await expect(accept).toBeVisible()
-  const box = (await accept.boundingBox())!
+  // The map lays itself out again just after it is shown, and the button is drawn anew: wait for it to settle.
+  let box: { x: number; y: number; width: number; height: number } | null = null
+  await expect.poll(async () => (box = await accept.boundingBox()) !== null).toBe(true)
+  box = box!
   const onTop = await run.page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.closest('[data-testid="edge-accept"]') !== null, { x: box.x + box.width / 2, y: box.y + box.height / 2 })
   expect(onTop).toBe(true)
   await accept.click()

@@ -27,6 +27,8 @@ export interface ModelPack {
   title: string
   /** What it is for, one sentence. */
   purpose: string
+  /** What it is for on a system where that differs. */
+  purposeOn?: Partial<Record<NodeJS.Platform, string>>
   credit: string
   /** The model's name for llama-server's --alias, checked before a running server is used. */
   alias: string
@@ -104,6 +106,8 @@ export const MODEL_PACKS: Record<ModelPackId, ModelPack> = {
     dir: 'qwen3.5-4b',
     title: 'Handwriting reader',
     purpose: 'Turns your handwritten notes into text, with maths as LaTeX.',
+    // On Windows the notes are read by Windows itself; this model only gives a second opinion.
+    purposeOn: { win32: 'Checks words in your notes that Windows could not read, such as "Atter" for "After".' },
     credit: 'Qwen3.5-4B (Apache-2.0), run by llama.cpp (MIT)',
     alias: 'qwen3.5-4b',
     model: {
@@ -119,7 +123,7 @@ export const MODEL_PACKS: Record<ModelPackId, ModelPack> = {
       size: 672423616
     },
     context: 4096,
-    platforms: ['linux']
+    platforms: ['linux', 'win32']
   }
 }
 

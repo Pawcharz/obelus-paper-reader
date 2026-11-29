@@ -280,9 +280,21 @@ export interface AppSettings {
   findMaths?: boolean
   /** Model downloads the user answered "Not now" to; the app does not offer them again. */
   declinedModels?: ModelPackId[]
+  /**
+   * Whether words the text reader could not read (not real words) are shown to the local handwriting
+   * model for a second opinion. Windows only, and only when that model is there. Missing: on.
+   */
+  checkWords?: boolean
+  /**
+   * Whether equations in an HTML report that come with no LaTeX (pictures of maths, maths drawn with
+   * no source kept) are read from their picture by a local model when the report is added. Missing: on.
+   */
+  readMathPictures?: boolean
 }
 
-/** A local model the app can download: "math" (Windows, maths in notes), "text" (Linux, handwriting). */
+export type { DoubtfulWord } from './wordCheck'
+
+/** A local model the app can download: "math" (Windows, maths in notes), "text" (handwriting: the reader on Linux, a second opinion on Windows). */
 export type ModelPackId = 'math' | 'text'
 
 export interface ModelStatus {

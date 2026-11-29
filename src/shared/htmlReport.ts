@@ -49,3 +49,15 @@ export function titleFromHtml(html: string): string {
   }
   return ''
 }
+
+/**
+ * For a MathJax 3/4 combined component that draws maths as HTML text (tex-chtml.js and kin),
+ * the same component drawing SVG; null for any other URL. Reports are printed with SVG output,
+ * so equations print as clean outlines and the LaTeX text layer is the only text they have.
+ */
+export function mathjaxSvgUrl(url: string): string | null {
+  if (!/^https?:/i.test(url) || !/mathjax/i.test(url)) return null
+  const m = /^(.*\/)((?:tex-mml|tex|mml)-chtml(?:-full)?)(\.js(?:[?#].*)?)$/i.exec(url)
+  if (!m) return null
+  return m[1] + m[2].replace(/chtml/i, 'svg') + m[3]
+}

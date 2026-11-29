@@ -1,17 +1,20 @@
 import { ReactNode, RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { rememberedScroll, rememberedTab, rememberScroll, rememberTab } from './paneMemory'
 import { TRASH } from '../keys'
-import Markdown, { defaultUrlTransform } from 'react-markdown'
+import Markdown from 'react-markdown'
 import { askConfirm } from '../confirm'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
 import 'katex/dist/katex.min.css'
-import { Annotations, MarginNote, MathLayout, PaperEntry, SideNote } from '../../shared/types'
+import { Annotations, MarginNote, MathLayout, PaperEntry, SideNote, Target } from '../../shared/types'
 import { rehypeMathLayout } from './mathLayout'
 import { targetLabel } from '../../shared/inkLogic'
 import { MathText } from '../MathText'
-import { matchSpans, parseTextLink } from '../../shared/textFind'
+import { matchSpans } from '../../shared/textFind'
+import { MatchedAnswers } from '../../shared/answers'
+import { AnswerList } from './Answers'
+import { LinkProps, NoteLink, noteUrl, sideNoteMatches } from './noteLinks'
 
 interface Props {
   entry: PaperEntry
@@ -37,11 +40,17 @@ interface Props {
   mathLayout?: MathLayout
   /** Notes waiting for or in recognition (a local model can take ~10 s): shown as "reading…". */
   readingIds?: ReadonlySet<string>
+  /** What an agent answered or commented, put with the note or mark each is about. */
+  answers?: MatchedAnswers
+  /** Called after an answer was deleted here, so the page shows it gone at once. */
+  onAnswerDeleted?: () => void
+  /** A side: link was tapped: shows that side note, scrolled to the part about the note or mark `anchor`. */
+  openSide?: { id: string; anchor: string; tick: number } | null
 }
 
 const MARKS_TAB = '__marks__'
 
-export function RightPane({ entry, annotations, onJumpNote, onJumpTarget, onShowNote, onShowMark, onJumpPage, onJumpText, onWebLink, findQuery = '', findFocus = null, newNoteTick = 0, mathLayout = 'wrap', readingIds }: Props) {
+export function RightPane({ entry, annotations, onJumpNote, onJumpTarget, onShowNote, onShowMark, onJumpPage, onJumpText, onWebLink, findQuery = '', findFocus = null, newNoteTick = 0, mathLayout = 'wrap', readingIds, answers, onAnswerDeleted, openSide = null }: Props) {
   const paperId = entry.meta.id
   const [notes, setNotes] = useState<SideNote[]>([])
   // Opens on the tab showing when the pane was last closed for this paper.
@@ -97,6 +106,24 @@ export function RightPane({ entry, annotations, onJumpNote, onJumpTarget, onShow
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [newNoteTick])
 
+  // A side: link: its own tick, so tapping the same link again scrolls there again.
+  const [sideAnchor, setSideAnchor] = useState<{ path: string; anchor: string; tick: number } | null>(null)
+  const openNoteAt = useCallback((id: string, anchor: string) => {
+    const n = notes.find((x) => sideNoteMatches(x, id))
+    if (!n) return false
+    // The place the note was last scrolled to is not put back over the place the link goes to.
+    if (anchor) rememberScroll(paperId, n.path, 0)
+    setTab(n.path)
+    setSideAnchor((a) => ({ path: n.path, anchor, tick: (a?.tick ?? 0) + 1 }))
+    return true
+  }, [notes, paperId])
+  const seenSide = useRef(0)
+  useEffect(() => {
+    if (!openSide || !loaded || openSide.tick === seenSide.current) return
+    seenSide.current = openSide.tick
+    openNoteAt(openSide.id, openSide.anchor)
+  }, [openSide, loaded, openNoteAt])
+
   const active = notes.find((n) => n.path === tab)
 
   return (
@@ -117,7 +144,9 @@ export function RightPane({ entry, annotations, onJumpNote, onJumpTarget, onShow
       {!loaded ? (
         <div className="marks" />
       ) : tab === MARKS_TAB || !active ? (
-        <MarksList paperId={paperId} annotations={annotations} onJumpNote={onJumpNote} onJumpTarget={onJumpTarget} readingIds={readingIds} />
+        <MarksList paperId={paperId} annotations={annotations} onJumpNote={onJumpNote} onJumpTarget={onJumpTarget} readingIds={readingIds}
+          answers={answers} mathLayout={mathLayout} onAnswerDeleted={onAnswerDeleted}
+          links={{ annotations, onJumpNote: onShowNote, onJumpTarget: onShowMark, onJumpPage, onJumpText, onWebLink, onSideNote: (id, a) => void openNoteAt(id, a) }} />
       ) : (
         <NoteEditor
           key={active.path}
@@ -129,6 +158,8 @@ export function RightPane({ entry, annotations, onJumpNote, onJumpTarget, onShow
           onJumpPage={onJumpPage}
           onJumpText={onJumpText}
           onWebLink={onWebLink}
+          onSideNote={(id, a) => void openNoteAt(id, a)}
+          anchor={sideAnchor?.path === active.path ? sideAnchor : null}
           findQuery={findQuery}
           findCurrent={findFocus?.path === active.path ? findFocus.occurrence : -1}
           findTick={findFocus?.tick ?? 0}
@@ -193,13 +224,21 @@ function MarksList({
   annotations,
   onJumpNote,
   onJumpTarget,
-  readingIds
+  readingIds,
+  answers,
+  links,
+  mathLayout,
+  onAnswerDeleted
 }: {
   paperId: string
   annotations: Annotations | null
   onJumpNote: (n: MarginNote) => void
   onJumpTarget: (id: string) => void
   readingIds?: ReadonlySet<string>
+  answers?: MatchedAnswers
+  links: LinkProps
+  mathLayout: MathLayout
+  onAnswerDeleted?: () => void
 }) {
   const [onlyNoTarget, setOnlyNoTarget] = useState(false)
   const notes = useMemo(
@@ -209,12 +248,21 @@ function MarksList({
   const lacksTarget = (n: MarginNote) => n.kind !== 'drawing' && n.targetIds.length === 0
   const noTargetCount = notes.filter(lacksTarget).length
   const shown = onlyNoTarget ? notes.filter(lacksTarget) : notes
-  const byPage: [number, MarginNote[]][] = []
-  for (const n of shown) {
+  // A mark an agent commented on is listed too, in its place on the page, so the comment has a home.
+  const commented: Target[] = onlyNoTarget ? [] : (annotations?.targets ?? []).filter((t) => answers?.byMark.has(t.id))
+  type Item = { page: number; y: number; note?: MarginNote; mark?: Target }
+  const items: Item[] = [
+    ...shown.map((n) => ({ page: n.page, y: n.box[1], note: n })),
+    ...commented.map((t) => ({ page: t.page ?? 0, y: t.rects?.[0]?.[1] ?? 0, mark: t }))
+  ].sort((a, b) => a.page - b.page || a.y - b.y)
+  const byPage: [number, Item[]][] = []
+  for (const it of items) {
     const last = byPage[byPage.length - 1]
-    if (last && last[0] === n.page) last[1].push(n)
-    else byPage.push([n.page, [n]])
+    if (last && last[0] === it.page) last[1].push(it)
+    else byPage.push([it.page, [it]])
   }
+  const answerProps = { links, mathLayout, onDeleted: () => onAnswerDeleted?.() }
+  const loose = onlyNoTarget ? [] : answers?.loose ?? []
   const scrollRef = useRef<HTMLDivElement>(null)
   useRememberedScroll(scrollRef, paperId, onlyNoTarget ? `${MARKS_TAB}:no-target` : MARKS_TAB)
   const targets = annotations?.targets ?? []
@@ -232,6 +280,13 @@ function MarksList({
       {n.targetIds.map((id) => (
         <button key={id} className="quote-row" onClick={() => onJumpTarget(id)}><MathText text={quote(id)} /></button>
       ))}
+      {answers?.byNote.has(n.id) && <div className="pane-answers" data-testid="pane-answers"><AnswerList answers={answers.byNote.get(n.id) ?? []} {...answerProps} /></div>}
+    </li>
+  )
+  const renderMark = (t: Target) => (
+    <li key={t.id} className="mark-item" data-testid="mark-comment-item">
+      <button className="quote-row own" onClick={() => onJumpTarget(t.id)}><MathText text={quote(t.id)} /></button>
+      <div className="pane-answers" data-testid="pane-answers"><AnswerList answers={answers?.byMark.get(t.id) ?? []} {...answerProps} /></div>
     </li>
   )
   return (
@@ -244,83 +299,26 @@ function MarksList({
           No target ({noTargetCount})
         </button>
       </div>
-      {notes.length === 0 ? (
+      {notes.length === 0 && items.length === 0 ? (
         <p className="hint">Write in the margin with the pen. Notes appear here.</p>
-      ) : shown.length === 0 ? (
+      ) : items.length === 0 ? (
         <p className="hint">Every note has a target.</p>
       ) : (
         byPage.map(([page, list]) => (
           <section key={page} data-testid="notes-page">
             <h4>Page {page + 1}</h4>
-            <ul>{list.map(renderNote)}</ul>
+            <ul>{list.map((it) => (it.note ? renderNote(it.note) : renderMark(it.mark!)))}</ul>
           </section>
         ))
       )}
+      {loose.length > 0 && (
+        <section data-testid="loose-answers">
+          <h4 title="The note or mark each was about was deleted, or its file names none. Delete them, or leave them.">Answers with no note ({loose.length})</h4>
+          <div className="pane-answers"><AnswerList answers={loose} {...answerProps} /></div>
+        </section>
+      )}
     </div>
   )
-}
-
-/** Links an agent can write in a side note, explained in the library's AGENTS.md. */
-function noteUrl(url: string): string {
-  return /^(note|mark|page|text):/i.test(url) ? url : defaultUrlTransform(url)
-}
-
-/** The visible text of a link, for looking the paper up. */
-function plainText(node: ReactNode): string {
-  if (typeof node === 'string' || typeof node === 'number') return String(node)
-  if (Array.isArray(node)) return node.map(plainText).join('')
-  if (node && typeof node === 'object' && 'props' in node) return plainText((node.props as { children?: ReactNode }).children)
-  return ''
-}
-
-interface LinkProps {
-  annotations: Annotations | null
-  onJumpNote: (n: MarginNote) => void
-  onJumpTarget: (id: string) => void
-  onJumpPage: (page: number) => void
-  onJumpText: (page: number, quote: string) => void
-  onWebLink: (text: string, url: string, clientX: number, clientY: number) => void
-}
-
-function NoteLink({ href = '', children, ...p }: LinkProps & { href?: string; children?: ReactNode }) {
-  // Words on a page: text:<page from 1>:<quote>.
-  if (/^text:/i.test(href)) {
-    const t = parseTextLink(href)
-    if (!t) return <span className="note-link broken" data-testid="note-link-broken" title="Nothing to go to: the link needs a page and the words to find, as text:4:Training objective">{children}</span>
-    return (
-      <a href={href} className="note-link text" data-testid="note-link-text" title={`Go to “${t.quote}” on p. ${t.page}`}
-        onClick={(e) => { e.preventDefault(); p.onJumpText(t.page - 1, t.quote) }}>{children}</a>
-    )
-  }
-  const m = /^(note|mark|page):(.+)$/i.exec(href)
-  if (m) {
-    const kind = m[1].toLowerCase()
-    const id = m[2].trim()
-    const note = kind === 'note' ? p.annotations?.marginNotes.find((n) => n.id === id) : undefined
-    const mark = kind === 'mark' ? p.annotations?.targets.find((t) => t.id === id) : undefined
-    const page = kind === 'page' ? Number.parseInt(id, 10) : NaN
-    const found = note || mark || (kind === 'page' && page >= 1)
-    if (!found) {
-      return <span className="note-link broken" data-testid="note-link-broken" title={`Nothing to go to: ${kind} ${id} is not in this paper`}>{children}</span>
-    }
-    const title = note ? `Go to your note on p. ${note.page + 1}: ${note.text}` : mark ? `Go to the mark: ${targetLabel(mark, true)}` : `Go to page ${page}`
-    return (
-      <a href={href} className={`note-link ${kind}`} data-testid={`note-link-${kind}`} title={title}
-        onClick={(e) => {
-          e.preventDefault()
-          if (note) p.onJumpNote(note)
-          else if (mark) p.onJumpTarget(mark.id)
-          else p.onJumpPage(page - 1)
-        }}>{children}</a>
-    )
-  }
-  if (/^https?:\/\//i.test(href)) {
-    return (
-      <a href={href} data-testid="note-link-web" title={href}
-        onClick={(e) => { e.preventDefault(); p.onWebLink(plainText(children), href, e.clientX, e.clientY) }}>{children}</a>
-    )
-  }
-  return <a href={href}>{children}</a>
 }
 
 /**
@@ -374,13 +372,40 @@ function useFindHighlight(root: RefObject<HTMLElement | null>, query: string, cu
   }, [query, current, tick, ...deps])
 }
 
-function NoteEditor({ paperId, note, onChanged, onDeleted, findQuery, findCurrent, findTick, mathLayout, ...links }: {
+/**
+ * Scrolls a side note to the part about one of the reader's notes or marks: the heading, item or
+ * paragraph holding the first link to it (note:<id> or mark:<id>), and flashes that part.
+ */
+function useAnchorScroll(ref: RefObject<HTMLElement | null>, anchor: { anchor: string; tick: number } | null, editing: boolean): void {
+  useEffect(() => {
+    const el = ref.current
+    if (!el || editing || !anchor?.anchor) return
+    const id = anchor.anchor
+    const link = [...el.querySelectorAll('a[href]')].find((a) => {
+      const h = a.getAttribute('href') ?? ''
+      return h === `note:${id}` || h === `mark:${id}`
+    })
+    const part = link?.closest('h1, h2, h3, h4, h5, h6, li, p') as HTMLElement | null
+    if (!part) return
+    const frame = requestAnimationFrame(() => {
+      el.scrollTop += part.getBoundingClientRect().top - el.getBoundingClientRect().top - 8
+      part.classList.remove('side-flash')
+      void part.offsetWidth
+      part.classList.add('side-flash')
+    })
+    const done = window.setTimeout(() => part.classList.remove('side-flash'), 1700)
+    return () => { cancelAnimationFrame(frame); window.clearTimeout(done) }
+  }, [ref, anchor?.anchor, anchor?.tick, editing])
+}
+
+function NoteEditor({ paperId, note, onChanged, onDeleted, findQuery, findCurrent, findTick, mathLayout, anchor, ...links }: {
   paperId: string; note: SideNote; onChanged: () => void; onDeleted: () => void; findQuery: string; findCurrent: number; findTick: number; mathLayout: MathLayout
+  anchor: { anchor: string; tick: number } | null
 } & LinkProps) {
   const components = useMemo(() => ({
     a: ({ href, children }: { href?: string; children?: ReactNode }) => <NoteLink href={href} {...links}>{children}</NoteLink>
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [links.annotations, links.onJumpNote, links.onJumpTarget, links.onJumpPage, links.onWebLink])
+  }), [links.annotations, links.onJumpNote, links.onJumpTarget, links.onJumpPage, links.onWebLink, links.onSideNote])
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState(note.body)
   const [title, setTitle] = useState(note.title)
@@ -388,6 +413,7 @@ function NoteEditor({ paperId, note, onChanged, onDeleted, findQuery, findCurren
   const rootRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   useRememberedScroll(scrollRef, paperId, note.path, !editing)
+  useAnchorScroll(scrollRef, anchor, editing)
   useFindHighlight(rootRef, editing ? '' : findQuery, findCurrent, findTick, [draft, title, editing, note.title, mathLayout])
   const rehypePlugins = useMemo(() => [[rehypeMathLayout, { mode: mathLayout }], rehypeKatex] as never, [mathLayout])
 

@@ -12,6 +12,9 @@
  * - neighbours: a doubtful word between two maths words is maths too; a relation sign takes in what
  *   it relates, a maths name what it applies to, unless those are real words.
  * Then a dash, "?" or "," read into a formula ("F=ma-Explain") goes back to the text.
+ * Garbage from the text reader (two written lines mixed into one: `Hin"e'us`, `te*;"%".`) is no
+ * evidence either way: it stays text, its ink is not counted (mixed lines look tall and scripted) and
+ * it does not join maths next to it. A wrong maths span costs more than a missed one (issue #10).
  * Measured on synthetic mixed notes built from one writer's ink (tests/real/mixedSynthetic.test.ts).
  */
 import { boxOf, clusterBox, splitLines } from './inkLogic'
@@ -54,6 +57,16 @@ const COMMON_SHORT = new Set(['it', 'is', 'in', 'on', 'of', 'to', 'be', 'as', 'a
 const ONE_LETTER_WORDS = /^[aAIioOuUwWzZ]$/
 /** A relation sign written on its own between words. */
 const RELATION = /^(?:[=<>≤≥≠~≈]|==|<=|>=)$/
+/**
+ * Double quotes inside a word: Windows Ink fills noise with them when it cannot read the ink (lines
+ * mixed together: `Hin"e'us`, `"pm?e",uld"hat""about`). Its maths readings have them rarely, and then
+ * with operators around them ("I-."*x*x"), which keep such a word maths evidence.
+ */
+const NOISE = /["„“”]/
+/** Operators that keep a word with noise in it maths evidence: one of these, or two symbols. */
+const OPERATOR = /[=<>≤≥≠^_|∑∫√]/
+/** Quotes and sentence marks written on their own: their ink says nothing about maths. */
+const SENTENCE_MARKS = /^["'„“”!?.,;:…]+$/
 /** Signals of the context rules: a word made maths by them, against its own looks, is asked about. */
 const CONTEXT_SIGNALS = ['next to maths', 'function name before brackets', 'in a bracketed group', 'relation sign', 'beside a relation sign', 'applied to the next word', 'after a maths function']
 
@@ -72,6 +85,10 @@ export function readingScore(w: RecognizedWord): { score: number; signals: strin
   // read as Polish "pa". Longer real words are firmly text.
   if (w.real && letters === 2 && t.length === 2) return { score: -1.5, signals: ['short real word'] }
   if (w.real && letters >= 2) return { score: -3, signals: ['real word'] }
+  // Noise, not a reading: text, whatever its ink looks like (judgeWords ignores the ink).
+  if (letters >= 2 && NOISE.test(core) && !OPERATOR.test(t) && (t.match(SYMBOLS) ?? []).length < 2) {
+    return { score: -1, signals: ['garbled reading'] }
+  }
   if (TEXT_PUNCTUATION.test(t)) return { score: -1, signals: ['punctuation'] }
   // A lone digit or symbol between words ("det. + stoch.", "page 2") is text unless maths is next to it.
   if (t.length === 1 && !letters) return { score: /[=<>≤≥]/.test(t) ? 1 : 0.5, signals: ['lone symbol'] }
@@ -81,12 +98,14 @@ export function readingScore(w: RecognizedWord): { score: number; signals: strin
   if (!w.real && /\)$/.test(t) && !t.includes('(') && letters >= 3 && letters <= 6) {
     return { score: 2, signals: ['bracket closed but not opened'] }
   }
-  if (core && JOINED_LETTERS.test(core)) {
-    const n = (core.match(/\p{L}/gu) ?? []).length
+  // A word broken at the end of a line, or still being written: "approach-".
+  const unbroken = core.replace(/(\p{L}{2})[-–—]$/u, '$1')
+  if (unbroken && JOINED_LETTERS.test(unbroken)) {
+    const n = (unbroken.match(/\p{L}/gu) ?? []).length
     if (n >= 2) return { score: -1.5, signals: ['letters'] }
     // A single letter that is a word ("I", "a", Polish "w") leans to text and ignores its ink. Any
     // other letter is a variable ("x", "n", "f"): undecided, the neighbours and the ink tip it.
-    if (ONE_LETTER_WORDS.test(core)) return { score: -0.5, signals: ['one-letter word'] }
+    if (ONE_LETTER_WORDS.test(unbroken)) return { score: -0.5, signals: ['one-letter word'] }
     return { score: 0.5, signals: ['single letter'] }
   }
   const symbols = (t.match(SYMBOLS) ?? []).length
@@ -145,6 +164,8 @@ export function inkScore(word: Item[], line: Item[], glyph: number, singleLetter
   return { score, signals }
 }
 
+const garbled = (j: WordJudgement) => j.signals.includes('garbled reading')
+
 /**
  * Labels each word of a text reading as text or maths. `words` boxes are relative to the strokes'
  * top left, as the recognizer reported them; `forced` are your own choices, which always win.
@@ -187,12 +208,15 @@ export function judgeWords(
       if (st) g.signals.push(st > 1 ? 'small line stacked on another' : 'has a small line stacked on it')
       // A lone digit or symbol, or a one-letter word ("I", "a", "w"), is maths only through its
       // neighbours, never through its ink alone.
-      const inkless = r.signals.includes('lone symbol') || r.signals.includes('one-letter word')
+      // Nor are quotes and sentence marks written on their own ("!", '"' read from mixed lines).
+      const inkless = r.signals.includes('lone symbol') || r.signals.includes('one-letter word') ||
+        (r.signals.includes('punctuation') && SENTENCE_MARKS.test(w.text.trim()))
       // Stacking (a limit or script line split off by the text reader) is structure, not ink shape: it counts.
       // Real words ignore ink and stacking: in joined-up writing their loops and ascenders look like
       // scripts and tall symbols (a writer's "Therefore", "is", "dumb" all did), and a line split in two
       // made "am", "us" look stacked. Only context rules (a function name) can still make them maths.
-      const realWord = w.real && r.score <= -1.5
+      // Garbled readings ignore ink too: ink of two lines mixed together spans both (issue #10).
+      const realWord = (w.real && r.score <= -1.5) || r.signals.includes('garbled reading')
       // A one-letter word still takes a fraction bar: "1 over 2" reads as "I".
       const bar = r.signals.includes('one-letter word') && g.signals.includes('fraction bar') ? 2 : 0
       const score = realWord ? r.score : inkless ? r.score + st + bar : r.score + g.score + st
@@ -208,7 +232,10 @@ export function judgeWords(
         const t = judged[e].word.text.trim()
         if (!/\)[?.,;:!]*$/.test(t)) continue
         const group = judged.slice(k, e + 1)
-        if (group.some((j) => j.word.real && j.score <= -3) || group.some((j) => forcedKind(j.strokeIds))) break
+        if (group.some((j) => j.word.real && j.score <= -3) || group.some((j) => forcedKind(j.strokeIds)) || group.some(garbled)) break
+        // A plain little word standing by itself inside the brackets ("(now at t=1)") is a remark in
+        // brackets, not a formula: only its maths part is maths.
+        if (group.slice(1, -1).some((j) => j.word.real && COMMON_SHORT.has(j.word.text.trim().toLowerCase()))) break
         for (const j of group) if (j.kind !== 'math') { j.kind = 'math'; j.signals.push('in a bracketed group') }
         break
       }
@@ -218,7 +245,8 @@ export function judgeWords(
       changed = false
       for (let k = 0; k < judged.length; k++) {
         const j = judged[k]
-        if (j.kind === 'math' || forcedKind(j.strokeIds)) continue
+        // Garbage is never pulled into maths by its neighbours.
+        if (j.kind === 'math' || forcedKind(j.strokeIds) || garbled(j)) continue
         const left = judged[k - 1]?.kind === 'math', right = judged[k + 1]?.kind === 'math'
         const tiny = j.word.text.trim().length <= 2 && !(j.word.real && j.word.text.trim().length === 2)
         // A word whose reading leans to maths ("P(ANB)", a variable letter) joins maths next to it;
@@ -244,7 +272,7 @@ export function judgeWords(
           continue
         }
         // A maths function followed by what it applies to: "tan x", "exp (-x", "log 8", "tan Li" (α_i).
-        const operand = (o: WordJudgement | undefined) => !!o && o.score > -3 && !forcedKind(o.strokeIds) &&
+        const operand = (o: WordJudgement | undefined) => !!o && o.score > -3 && !forcedKind(o.strokeIds) && !garbled(o) &&
           !TEXT_PUNCTUATION.test(o.word.text.trim()) && !COMMON_SHORT.has(o.word.text.trim().toLowerCase())
         if (j.signals.includes('maths function name') && operand(nextW)) {
           j.kind = 'math'; j.signals.push('applied to the next word')

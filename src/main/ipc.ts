@@ -6,9 +6,11 @@ import { promises as fs } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import chokidar, { FSWatcher } from 'chokidar'
-import type { AddOutcome, AddToMapOutcome, ChangeEvent, ManualDetails, PdfHints, SignInOutcome } from '../shared/api'
+import type { AddOutcome, AddToMapOutcome, ChangeEvent, ManualDetails, PdfHints, RebuildCommit, RebuildInfo, RebuildResult, RebuildStart, SignInOutcome } from '../shared/api'
 import {
+  Annotations,
   AppSettings,
+  InkFile,
   Layer,
   PaperEntry,
   PaperMeta,
@@ -19,19 +21,23 @@ import {
   SideNote,
   Workspace,
   UsageEvent,
-  ModelPackId
+  ModelPackId,
+  SCHEMA_VERSION
 } from '../shared/types'
-import { findArxivId, findDoi, newId, paperIdFor } from '../shared/ids'
+import { findArxivId, findDoi, newId, paperIdFor, safeSegment } from '../shared/ids'
 import { mapContains, mapShortName, suggestReferenceEdge } from '../shared/mapLogic'
 import { SettingsStore } from './settings'
 import { UsageLog } from './usageLog'
 import { PaperStore } from './storage/paperStore'
 import { MapStore } from './storage/mapStore'
-import { exists, writeAtomic } from './storage/atomic'
+import { exists, readJson, writeAtomic } from './storage/atomic'
+import { FileChange, fingerprint, keepVersion, layerFolders, listVersions, paperFiles, replaceFiles, restoreVersion, versionDir } from './storage/paperVersions'
 import { NullEngine, RecognitionEngine, recognizerChoice } from './recognition/engine'
 import { WindowsInkEngine } from './recognition/windowsInk'
 import { MathEngine } from './recognition/mathEngine'
 import { VlmEngine } from './recognition/vlmEngine'
+import { WordChecker } from './recognition/wordChecker'
+import type { DoubtfulWord } from '../shared/wordCheck'
 import { labFiles, ModelMissingError, ModelStore } from './models/store'
 import { MODEL_PACKS, packsFor } from './models/catalog'
 import { Fetcher, defaultFetcher, Resolver } from './lookup/resolve'
@@ -39,7 +45,8 @@ import { titleSimilarity } from './lookup/refText'
 import { purgeCache, touch } from './cache'
 import { fakeFetcher } from './lookup/fakeFetcher'
 import { writeAgentGuide } from './agentGuide'
-import { htmlToPdf } from './htmlToPdf'
+import { htmlToPdf, ReadMathPicture } from './htmlToPdf'
+import { cleanPrintedLatex, PRINTED_MATH_PROMPT } from '../shared/reportMath'
 import { isHtmlFile } from '../shared/htmlReport'
 import { googleClient, googleClientFile } from './auth/config'
 import { SignInHandle, signInWithGoogle } from './auth/google'
@@ -102,6 +109,30 @@ export async function registerIpc(getWindow: () => BrowserWindow | null): Promis
         ? new VlmEngine({ files: packFiles('text') })
         : new NullEngine()
   const mathEngine = new MathEngine(packFiles('math'))
+  // On Windows the handwriting model, when it is there, gives a second opinion on words Windows Ink
+  // could not read (shared/wordCheck.ts). Its server starts only when a word is first asked about.
+  const secondReader = engine instanceof WindowsInkEngine ? new VlmEngine({ files: packFiles('text') }) : null
+  const wordChecker = engine instanceof WindowsInkEngine && secondReader ? new WordChecker(secondReader, (w) => engine.spell(w)) : null
+  const wordCheckOn = async () => !!wordChecker && (await settings.get()).checkWords !== false && (await models.files('text')) !== null
+  // Equations in an HTML report with no LaTeX are read from their picture: by the handwriting model
+  // (Qwen3.5 4B, measured best on printed symbols) when it is there, else by the maths model.
+  const pictureVlm = engine instanceof VlmEngine ? engine : secondReader
+  const mathPictureReader = async (): Promise<ReadMathPicture | undefined> => {
+    if ((await settings.get()).readMathPictures === false) return undefined
+    if (pictureVlm && (await models.files('text'))) {
+      return async (png) => {
+        const r = await pictureVlm.readImage(png, false, { prompt: PRINTED_MATH_PROMPT, maxTokens: 400 })
+        return r.ok ? cleanPrintedLatex(r.raw) : ''
+      }
+    }
+    if (await models.files('math')) {
+      return async (png) => {
+        const r = await mathEngine.recognize(png)
+        return r.ok ? cleanPrintedLatex(r.raw) : ''
+      }
+    }
+    return undefined
+  }
   const fetcher: Fetcher = process.env.PAPER_READER_FAKE_NET ? fakeFetcher : defaultFetcher
   const resolver = new Resolver(
     fetcher,
@@ -150,6 +181,31 @@ export async function registerIpc(getWindow: () => BrowserWindow | null): Promis
     getWindow()?.webContents.send('change', event)
   }
 
+  // Work on a paper's files goes one at a time, so a save never lands while the files are being replaced.
+  let fileWork: Promise<unknown> = Promise.resolve()
+  function inTurn<T>(work: () => Promise<T>): Promise<T> {
+    const run = fileWork.then(work, work)
+    fileWork = run.catch(() => undefined)
+    return run
+  }
+  /** Reports converted again and waiting for their notes to be carried over (see rebuildStart). */
+  const rebuilds = new Map<string, { id: string; folder: string; pdfPath: string; print: string }>()
+
+  async function rebuildInfoFor(id: string): Promise<RebuildInfo & { entry?: PaperEntry }> {
+    const entry = await (await store()).get(id)
+    const me = safeSegment(await author())
+    if (!entry) return { hasOriginal: false, reason: 'This paper is not in the library any more.', people: [], me, previous: null }
+    const people = await layerFolders(entry.folder)
+    const newest = (await listVersions(entry.folder))[0]
+    const previous = newest ? { name: newest.name, made: newest.made, kind: newest.kind } : null
+    const base = { people, me, previous, entry }
+    if (!entry.meta.original) return { ...base, hasOriginal: false, reason: 'This paper was not made from an HTML report.' }
+    if (!(await exists(join(entry.folder, entry.meta.original)))) {
+      return { ...base, hasOriginal: false, reason: `The HTML report (${entry.meta.original}) is no longer in the paper's folder, so there is nothing to rebuild it from. Nothing was changed.` }
+    }
+    return { ...base, hasOriginal: true }
+  }
+
   let watcher: FSWatcher | null = null
   const timers = new Map<string, NodeJS.Timeout>()
   function debounced(key: string, event: ChangeEvent): void {
@@ -166,7 +222,7 @@ export async function registerIpc(getWindow: () => BrowserWindow | null): Promis
     watcher = chokidar.watch(ws.path, { ignoreInitial: true, ignored })
     const handle = (p: string): void => {
       const norm = p.replace(/\\/g, '/')
-      const noteMatch = /^(.*\/papers\/[^/]+)\/(?:people\/[^/]+|group)\/notes\/[^/]+\.md$/.exec(norm)
+      const noteMatch = /^(.*\/papers\/[^/]+)\/(?:people\/[^/]+|group)\/(?:notes|answers)\/[^/]+\.md$/.exec(norm)
       if (noteMatch) debounced(`notes:${noteMatch[1]}`, { kind: 'notes', folder: noteMatch[1] })
       else if (norm.endsWith('/paper.md')) {
         debounced('papers', { kind: 'papers' })
@@ -344,10 +400,99 @@ export async function registerIpc(getWindow: () => BrowserWindow | null): Promis
       await fs.mkdir(previewsDir(), { recursive: true })
       const pdfPath = join(previewsDir(), `${newId('html')}.pdf`)
       try {
-        const { title } = await htmlToPdf(path, pdfPath)
+        const { title } = await htmlToPdf(path, pdfPath, { readMaths: await mathPictureReader() })
         return { ok: true as const, pdfPath, titleGuess: title }
       } catch (e) {
         return { ok: false as const, reason: `This report could not be turned into a PDF. ${(e as Error).message}` }
+      }
+    },
+    rebuildInfo: async (id: string): Promise<RebuildInfo> => {
+      const { entry: _entry, ...info } = await rebuildInfoFor(id)
+      return info
+    },
+    rebuildStart: async (id: string): Promise<RebuildStart> => {
+      const info = await rebuildInfoFor(id)
+      const entry = info.entry
+      if (!entry || !info.hasOriginal) return { ok: false, reason: info.reason ?? 'This paper cannot be rebuilt.' }
+      if (!entry.meta.has_pdf) return { ok: false, reason: 'This paper has no PDF to carry notes over from.' }
+      await fs.mkdir(previewsDir(), { recursive: true })
+      const pdfPath = join(previewsDir(), `${newId('rebuild')}.pdf`)
+      try {
+        await htmlToPdf(join(entry.folder, entry.meta.original!), pdfPath, { readMaths: await mathPictureReader() })
+      } catch (e) {
+        return { ok: false, reason: `The report could not be turned into a PDF again. ${(e as Error).message} Nothing was changed.` }
+      }
+      return inTurn(async () => {
+        const layers: { person: string; layer: Layer }[] = []
+        for (const person of await layerFolders(entry.folder)) {
+          const dir = join(entry.folder, 'people', person)
+          const annotations = (await readJson<Annotations>(join(dir, 'annotations.json'))) ??
+            { schema: SCHEMA_VERSION, paperId: id, authorId: person, targets: [], marginNotes: [] }
+          const ink = (await readJson<InkFile>(join(dir, 'ink.json'))) ?? { schema: SCHEMA_VERSION, paperId: id, authorId: person, strokes: [] }
+          layers.push({ person, layer: { annotations, ink } })
+        }
+        const notes: { relative: string; text: string }[] = []
+        for (const relative of await paperFiles(entry.folder)) {
+          if (relative.endsWith('.md')) notes.push({ relative, text: await fs.readFile(join(entry.folder, relative), 'utf8') })
+        }
+        const token = newId('rb')
+        rebuilds.set(token, { id, folder: entry.folder, pdfPath, print: await fingerprint(entry.folder) })
+        return { ok: true, token, oldPdf: await fs.readFile(join(entry.folder, 'paper.pdf')), newPdf: await fs.readFile(pdfPath), layers, notes }
+      })
+    },
+    rebuildCommit: async (token: string, result: RebuildResult): Promise<RebuildCommit> => {
+      const job = rebuilds.get(token)
+      if (!job) return { ok: false, reason: 'This rebuild was already finished or dropped. Start it again.' }
+      rebuilds.delete(token)
+      try {
+        return await inTurn(async () => {
+          if ((await fingerprint(job.folder)) !== job.print) {
+            return { ok: false as const, reason: 'The notes on this paper changed while it was being rebuilt (on this or another computer). Nothing was changed; start the rebuild again.' }
+          }
+          const people = new Set(await layerFolders(job.folder))
+          const changes: FileChange[] = []
+          for (const { person, layer } of result.layers) {
+            if (!people.has(person)) throw new Error(`Unknown notes folder: ${person}`)
+            changes.push({ relative: `people/${person}/annotations.json`, data: JSON.stringify(layer.annotations, null, 2) })
+            changes.push({ relative: `people/${person}/ink.json`, data: JSON.stringify(layer.ink) })
+          }
+          for (const n of result.notes) changes.push({ relative: n.relative, data: n.text })
+          for (const p of result.pictures) changes.push({ relative: p.relative, data: new Uint8Array(p.png) })
+          // The PDF goes last: until then the old PDF is still the one shown.
+          changes.push({ relative: 'paper.pdf', from: job.pdfPath })
+          const kept = await keepVersion(job.folder, 'rebuild')
+          await replaceFiles(job.folder, changes, kept)
+          await writeAtomic(join(versionDir(job.folder, kept.name), 'rebuild-result.json'), JSON.stringify(result.report ?? null, null, 2)).catch(() => undefined)
+          const entry = await (await store()).get(job.id)
+          send({ kind: 'papers' })
+          send({ kind: 'notes', folder: job.folder.replace(/\\/g, '/') })
+          return { ok: true as const, backup: versionDir(job.folder, kept.name), entry: entry! }
+        })
+      } catch (e) {
+        return { ok: false, reason: `The rebuilt report could not be saved, and the paper was left as it was. ${(e as Error).message}` }
+      } finally {
+        await fs.rm(job.pdfPath, { force: true }).catch(() => undefined)
+      }
+    },
+    rebuildCancel: async (token: string) => {
+      const job = rebuilds.get(token)
+      rebuilds.delete(token)
+      if (job) await fs.rm(job.pdfPath, { force: true }).catch(() => undefined)
+    },
+    restorePrevious: async (id: string) => {
+      const entry = await (await store()).get(id)
+      if (!entry) return { ok: false as const, reason: 'This paper is not in the library any more.' }
+      try {
+        return await inTurn(async () => {
+          const newest = (await listVersions(entry.folder))[0]
+          if (!newest) return { ok: false as const, reason: 'There is no earlier version of this paper to go back to.' }
+          await restoreVersion(entry.folder, newest.name)
+          send({ kind: 'papers' })
+          send({ kind: 'notes', folder: entry.folder.replace(/\\/g, '/') })
+          return { ok: true as const, made: newest.made }
+        })
+      } catch (e) {
+        return { ok: false as const, reason: `The earlier version could not be put back. ${(e as Error).message}` }
       }
     },
     openOriginal: async (id: string) => {
@@ -460,7 +605,7 @@ export async function registerIpc(getWindow: () => BrowserWindow | null): Promis
 
     loadLayer: async (paperId: string) => (await store()).loadLayer(paperId, await author()),
     saveLayer: async (paperId: string, layer: Layer) =>
-      (await store()).saveLayer(paperId, await author(), layer),
+      inTurn(async () => (await store()).saveLayer(paperId, await author(), layer)),
     saveRegionImage: async (paperId: string, targetId: string, png: Uint8Array) =>
       (await store()).saveRegionImage(paperId, await author(), targetId, png),
 
@@ -469,6 +614,8 @@ export async function registerIpc(getWindow: () => BrowserWindow | null): Promis
       (await store()).createSideNote(paperId, await author(), init),
     saveSideNote: async (note: SideNote) => (await store()).saveSideNote(note),
     deleteSideNote: async (path: string) => trash((await store()).sideNotePath(path)),
+    listAnswers: async (paperId: string) => (await store()).listAnswers(paperId, await author()),
+    deleteAnswer: async (path: string) => trash((await store()).answerPath(path)),
     deletePaper: async (id: string) => {
       const st = await store()
       await trash(await st.takePaperFolder(id))
@@ -482,6 +629,10 @@ export async function registerIpc(getWindow: () => BrowserWindow | null): Promis
         vocabulary: hints?.vocabulary,
         preferred: hints?.preferred
       }),
+    /** Whether words Windows could not read are checked: switched on (the default) and the handwriting model is there. */
+    wordCheckReady: wordCheckOn,
+    checkWords: async (lines: number[][][], words: DoubtfulWord[], alternatives: string[][], vocabulary: string[]) =>
+      (await wordCheckOn()) ? wordChecker!.check(lines, words, alternatives, vocabulary).catch(() => []) : [],
     recognizeMath: (image: string) => mathEngine.recognize(image),
     /** Whether maths inside notes is found and read: switched on (the default) and the model is there. */
     mathReady: async () => (await settings.get()).findMaths !== false && (await models.files('math')) !== null,
@@ -629,6 +780,7 @@ export async function registerIpc(getWindow: () => BrowserWindow | null): Promis
     void watcher?.close()
     engine.dispose()
     mathEngine.dispose()
+    secondReader?.dispose()
     for (const p of packsFor()) models.cancel(p.id)
   }
 }

@@ -67,6 +67,31 @@ describe('moving ink regroups the notes around it', () => {
     moveInk(d, 0, new Set(['b0', 'b1', 'b2']), 0, 200, ids, 'now')
     expect(d.annotations.marginNotes).toHaveLength(3)
   })
+  it('keeps a first word with its line when a paragraph above is moved off the note (#8)', () => {
+    // Real writing: x-height letters 8 tall, ascenders and descenders make a line 26 tall. "For"
+    // sits 32 units before the next word: a wide word gap, but well under a line's height.
+    const letters = (p: string, x: number, y: number, n: number) => Array.from({ length: n }, (_, i) => {
+      const s = glyph(`${p}${i}`, x + i * 9, y)
+      const [top, h] = i % 5 === 1 ? [y - 10, 18] : i % 5 === 3 ? [y, 16] : [y, 8]
+      return { ...s, points: s.points.map(([px, py, pr, t]) => [px, top + ((py - y) / 10) * h, pr, t] as InkPoint) }
+    })
+    const above = [...letters('u', 0, 40, 14), ...letters('v', 0, 70, 14)]
+    const For = letters('f', 0, 140, 3)
+    const rest = [...letters('t', 58, 140, 9), ...letters('n', 148, 140, 4)]
+    const all = [...above, ...For, ...rest]
+    const d = { ink: { strokes: all }, annotations: { marginNotes: [note('m1', all, ['t1'])] } }
+    moveInk(d, 0, new Set(above.map((s) => s.id)), 0, -30, ids, 'now')
+    const notes = d.annotations.marginNotes
+    expect(notes).toHaveLength(2)
+    expect(notes.find((x) => x.id === 'm1')!.strokeIds.sort()).toEqual([...For, ...rest].map((s) => s.id).sort())
+  })
+  it('splits what is left behind at a clear gap between its lines', () => {
+    const [a, b, c] = [word('a', 0, 100), word('b', 0, 116), word('c', 0, 132)]
+    const d = { ink: { strokes: [...a, ...b, ...c] }, annotations: { marginNotes: [note('m1', [...a, ...b, ...c])] } }
+    // With the middle line gone, 22 units of clear space (over two letter heights) are left.
+    moveInk(d, 0, new Set(['b0', 'b1', 'b2']), 200, 0, ids, 'now')
+    expect(d.annotations.marginNotes).toHaveLength(3)
+  })
   it('just moves ink that belongs to no note', () => {
     const arrow = glyph('s', 0, 0)
     const d = { ink: { strokes: [arrow] }, annotations: { marginNotes: [] as MarginNote[] } }

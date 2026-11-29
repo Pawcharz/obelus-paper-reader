@@ -37,7 +37,12 @@ export async function launch(existing?: { dir: string; settings?: boolean }): Pr
         // Tests were laid out with half-page margins; the 100% default is tested on its own.
         marginShare: 0.5,
         // The tests drive the pen; PC mode is tested by switching to it.
-        mode: 'pen'
+        mode: 'pen',
+        // The handwriting model's second opinion on unreadable words is tested on its own: the drawn
+        // squiggles of most tests are not words, and each would be sent to the model.
+        checkWords: false,
+        // Likewise reading equations with no LaTeX from their picture (reportMaths.spec.ts turns it on).
+        readMathPictures: false
       })
     )
     await fs.mkdir(join(workspace, 'papers'), { recursive: true })

@@ -127,8 +127,8 @@ export class VlmEngine implements RecognitionEngine {
     }
   }
 
-  /** Reads one PNG (data: URL) of one written line. */
-  async readImage(image: string, keepLines = false): Promise<VlmReading> {
+  /** Reads one PNG (data: URL) of one written line. `ask` replaces the usual prompt, for a question about the image. */
+  async readImage(image: string, keepLines = false, ask?: { prompt: string; maxTokens?: number }): Promise<VlmReading> {
     const started = Date.now()
     try {
       return await this.server.use(async (base) => {
@@ -137,8 +137,8 @@ export class VlmEngine implements RecognitionEngine {
           headers: { 'Content-Type': 'application/json' },
           signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
           body: JSON.stringify({
-            messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: image } }, { type: 'text', text: this.o.prompt }] }],
-            temperature: 0, max_tokens: 256, chat_template_kwargs: { enable_thinking: false }
+            messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: image } }, { type: 'text', text: ask?.prompt ?? this.o.prompt }] }],
+            temperature: 0, max_tokens: ask?.maxTokens ?? 256, chat_template_kwargs: { enable_thinking: false }
           })
         })
         const j = (await res.json()) as { choices?: { message?: { content?: string } }[]; error?: { message?: string } }

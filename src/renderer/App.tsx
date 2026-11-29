@@ -474,7 +474,8 @@ export function App() {
       )}
 
       <div className="view">
-        {view.kind === 'library' && <Library key={workspaceTick} onOpen={(e) => openPaper(e)} notify={notify} onBusy={onBusy} onDeleted={(id) => closeTab(`paper:${id}`)} />}
+        {view.kind === 'library' && <Library key={workspaceTick} onOpen={(e) => openPaper(e)} notify={notify} onBusy={onBusy} onDeleted={(id) => closeTab(`paper:${id}`)}
+          onReplacing={(id) => { if (tabsRef.current.some((t) => t.key === `paper:${id}`)) closeTab(`paper:${id}`) }} />}
         {view.kind === 'map' && <MapView key={workspaceTick} onOpen={(e, mapId) => openPaper(e, mapId)} notify={notify} onBusy={onBusy} />}
         {tabs.map((t) => (
           <div key={t.key} className={view.kind === 'doc' && view.key === t.key ? 'view' : 'hidden-view'}>

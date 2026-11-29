@@ -27,6 +27,8 @@ export function SettingsDialog({ settings, onClose, onSaved, onSwitchWorkspace, 
   const [mathLayout, setMathLayout] = useState<MathLayout>(settings.mathLayout ?? 'wrap')
   const [mode, setMode] = useState<AppMode>(modeOf(settings))
   const [findMaths, setFindMaths] = useState(settings.findMaths !== false)
+  const [checkWords, setCheckWords] = useState(settings.checkWords !== false)
+  const [readMathPictures, setReadMathPictures] = useState(settings.readMathPictures !== false)
   const models = useModels()
 
   useEffect(() => {
@@ -53,7 +55,9 @@ export function SettingsDialog({ settings, onClose, onSaved, onSwitchWorkspace, 
         inputMode,
         mathLayout,
         mode,
-        findMaths
+        findMaths,
+        checkWords,
+        readMathPictures
       })
     )
     onClose()
@@ -153,6 +157,16 @@ export function SettingsDialog({ settings, onClose, onSaved, onSwitchWorkspace, 
                 Find maths written among the words of a note, and read it as maths
               </label>
             )}
+            {WINDOWS && (
+              <label className="check">
+                <input type="checkbox" data-testid="check-words" checked={checkWords} onChange={(e) => setCheckWords(e.target.checked)} />
+                Check words Windows could not read with the handwriting reader below (a second or two per word)
+              </label>
+            )}
+            <label className="check">
+              <input type="checkbox" data-testid="read-math-pictures" checked={readMathPictures} onChange={(e) => setReadMathPictures(e.target.checked)} />
+              Read equations in HTML reports that come without their LaTeX from their picture (a few seconds each, when the report is added)
+            </label>
             {models.map((m) => (
               <div key={m.id} className="local-model" data-testid={`model-${m.id}`}>
                 <div><b>{m.title}</b>: {m.purpose}</div>

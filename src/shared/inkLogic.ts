@@ -1,6 +1,6 @@
 import { InkPoint, MarginNote, Rect, Stroke, Target } from './types'
 import { bottom, buildQuote, rectsForWords, right, Word } from './pageText'
-import { hasMath, readableText, wordsToLatex } from './mathText'
+import { hasMath, joinLatex, latexPart, latexRunAt, readableText, wordsToLatex } from './mathText'
 
 export type StrokeKind = 'underline' | 'circle' | 'handwriting' | 'ink'
 
@@ -229,6 +229,9 @@ export function onDisplayLine(word: Word, allWords: Word[]): boolean {
  * a sentence stays an ordinary text mark, so its quote reads like the sentence.
  */
 export function isEquationCircle(words: Word[], allWords: Word[]): boolean {
+  // A report's equations are LaTeX in the text, which says outright which ones stand on their own line.
+  const runs = words.map((w) => latexRunAt(allWords, w.index))
+  if (runs.some((r) => r)) return runs.filter((r) => r?.display).length / words.length > 0.5
   if (!looksLikeMath(words)) return false
   const display = words.filter((w) => onDisplayLine(w, allWords)).length
   return display / words.length > 0.5
@@ -267,12 +270,16 @@ export function makeEquationTarget(
 ): Target {
   const box = inflate(unionBoxes(match.rects.map(rectToBox)), 2, 2)
   const indexes = match.words.map((w) => w.index)
-  const number = equationNumber(box, allWords)
   const around = buildQuote(allWords, Math.min(...indexes), Math.max(...indexes))
   // Only what was circled, so part of an equation quotes that part, not the glyphs between.
   const circled = [...match.words].sort((a, b) => a.index - b.index)
   const exact = circled.map((w) => w.text).join(' ')
-  const latex = wordsToLatex(circled)
+  // A report's equation is LaTeX in the text: the circled part of it, cut to well-formed maths. Its
+  // number is the \tag{…} of the whole equation, its printed "(6)" being a drawing.
+  const run = latexRunAt(allWords, circled[0].index)
+  const part = run ? latexPart(allWords, run, circled[0].index, Math.min(run.end, circled[circled.length - 1].index)) : undefined
+  const number = equationNumber(box, allWords) ?? part?.tag
+  const latex = part ? part.tex : wordsToLatex(circled)
   return {
     id,
     kind: 'region',
@@ -346,7 +353,24 @@ export function canExtendTarget(active: Target | undefined, next: Target, msSinc
 
 /** The quoted words with their maths as $LaTeX$, or undefined when they hold no maths. */
 export function readableQuote(allWords: Word[], first: number, last: number): string | undefined {
-  const text = readableText(allWords.slice(first, last + 1))
+  // A report's equations are LaTeX in the text. One that the quote covers only in part is cut to
+  // well-formed maths and given its $ signs, so it is still shown as maths; the rest reads as before.
+  const out: string[] = []
+  for (let i = first; i <= last;) {
+    const run = latexRunAt(allWords, i)
+    if (run) {
+      const to = Math.min(last, run.end)
+      const part = latexPart(allWords, run, i, to)
+      out.push(part.whole ? joinLatex(allWords.slice(run.start, run.end + 1)) : `$${part.tex}$`)
+      i = to + 1
+      continue
+    }
+    let j = i
+    while (j <= last && !latexRunAt(allWords, j)) j++
+    out.push(readableText(allWords.slice(i, j)))
+    i = j
+  }
+  const text = out.filter(Boolean).join(' ').replace(/\s+([.,;:])/g, '$1')
   return hasMath(text) ? text : undefined
 }
 
@@ -381,13 +405,19 @@ function medianHeight(strokes: Stroke[]): number {
   return h[Math.floor(h.length / 2)] ?? 8
 }
 
-/** Groups nearby strokes into separate notes, with gaps scaled to the writing size. */
-export function clusterStrokes(strokes: Stroke[], justWritten = false): Stroke[][] {
+/**
+ * Groups nearby strokes into separate notes, with gaps scaled to the writing size.
+ * `regroup` is for ink that already made up notes, after part of it was moved: it comes apart only
+ * at a clear gap, never at a wide word gap or the writer's usual space between lines.
+ */
+export function clusterStrokes(strokes: Stroke[], justWritten = false, regroup = false): Stroke[][] {
   if (strokes.length === 0) return []
   const h = Math.max(medianHeight(strokes), 5)
-  // Words on one line can sit a few letters apart and still be one note.
-  const gapX = Math.max(14, h * 3.5)
-  const gapY = Math.max(4, h * 0.9)
+  // Words on one line can sit a few letters apart and still be one note. Some writers leave more
+  // between words than 3.5 times their small letters, but not more than a line's height.
+  const gapX = Math.max(14, h * 3.5, regroup ? lineHeight(strokes) * 1.5 : 0)
+  // A new line written this far under a note still carries it on (see noteToJoin).
+  const gapY = Math.max(4, h * (regroup ? NEW_LINE_GAP : 0.9))
   const boxes = strokes.map((s) => boxOf(s.points))
   const parent = strokes.map((_, i) => i)
   const find = (i: number): number => (parent[i] === i ? i : (parent[i] = find(parent[i])))
@@ -420,12 +450,12 @@ export function clusterBox(strokes: Stroke[]): Box {
  * Notes that new strokes should join: grouping goes purely by closeness for now, however long ago
  * a note was written. Notes whose text was corrected by hand are left alone.
  */
-export function findNearbyNotes(cluster: Stroke[], notes: MarginNote[]): MarginNote[] {
+export function findNearbyNotes(cluster: Stroke[], notes: MarginNote[], withCorrected = false): MarginNote[] {
   const box = clusterBox(cluster)
   const h = Math.max(medianHeight(cluster), 5)
-  const zone = inflate(box, Math.max(14, h * 3.5), Math.max(6, h * 1.2))
+  const zone = inflate(box, Math.max(14, h * 3.5), Math.max(6, h * NEW_LINE_GAP))
   return notes.filter(
-    (n) => n.page === cluster[0].page && !n.corrected && n.kind !== 'drawing' && n.input !== 'typed' && intersects(zone, rectToBox(n.box))
+    (n) => n.page === cluster[0].page && (withCorrected || !n.corrected) && n.kind !== 'drawing' && n.input !== 'typed' && intersects(zone, rectToBox(n.box))
   )
 }
 
@@ -444,13 +474,24 @@ export function lineHeight(strokes: Stroke[]): number {
 export const CARRY_ON_MS = 6000
 
 /**
- * The one note that new writing carries on, if any. New writing never joins two notes into one.
- * - Writing that lands inside a note belongs to it, even if another note is near.
- * - Writing carries on a note to its right on the same line, or on the line below. A word written
- *   at the end of a line can leave a wide gap; a new line can start a little lower.
- * - Writing that ends just left of a note, or above it, is a note of its own unless it touches it.
- * - Right after writing a note, the gaps allowed are larger: the pen is still on it.
- * - A cluster much taller than the note's lines, such as a long arrow, only joins a note it lands in.
+ * How much clear space under a note, in heights of its small letters, a new line of it may leave.
+ * Across 150 later lines of real notes in the library, lines leave at most 1.8 of that between one
+ * line's tails and the next one's tall letters (most under 1); the gap between two paragraphs in
+ * issue #7 is 4.3.
+ */
+const NEW_LINE_GAP = 2
+
+/**
+ * The clear space a note leaves between its own lines, in the middle: the writer's line spacing,
+ * whatever the note's size. Lines whose letters overlap count as no space.
+ */
+function ownLineGap(lines: Stroke[][]): number {
+  const gaps = lines.slice(1).map((l, i) => Math.max(0, clusterBox(l).y0 - clusterBox(lines[i]).y1)).sort((a, b) => a - b)
+  return gaps[Math.floor(gaps.length / 2)] ?? 0
+}
+
+/**
+ * The one note that new writing carries on, if any. See notesToJoin.
  * `strokeOf` finds a note's strokes; `start` is when the new writing began.
  */
 export function noteToJoin(
@@ -459,51 +500,116 @@ export function noteToJoin(
   strokeOf: (id: string) => Stroke | undefined,
   start = Number.POSITIVE_INFINITY
 ): MarginNote | undefined {
+  return notesToJoin(cluster, notes, strokeOf, start)[0]
+}
+
+/**
+ * The notes that new writing carries on, the one it carries on first; empty for a new note.
+ * - Writing that lands inside a note belongs to it, even if another note is near.
+ * - Writing carries on a note to its right on the same line, or on the line below. A word written
+ *   at the end of a line can leave a wide gap. A new line can start a little lower, as far as the
+ *   writer's own space between lines allows; a clearly wider gap starts a new note, however large
+ *   the note above is.
+ * - A word or two written in front of a note on its line, a word gap away, starts that note. Longer
+ *   writing that ends left of a note, such as a line over the printed text, only joins if it touches.
+ * - Writing above a note is a note of its own unless it touches it.
+ * - Right after writing a note, the gaps allowed are larger: the pen is still on it.
+ * - A cluster much taller than the note's lines, such as a long arrow, only joins a note it lands in.
+ * - Writing joins two notes into one only where it fills the gap between them: on one line, such as
+ *   the first letter of a word whose other letters are already a note, or as a line written between
+ *   a note above and a note below, which leaves the lower note one line under the upper one.
+ */
+export function notesToJoin(
+  cluster: Stroke[],
+  notes: MarginNote[],
+  strokeOf: (id: string) => Stroke | undefined,
+  start = Number.POSITIVE_INFINITY,
+  /** Also notes whose text was typed over: for ink that is moved, whose text is kept, not read again. */
+  withCorrected = false
+): MarginNote[] {
   const c = clusterBox(cluster)
   const cx = (c.x0 + c.x1) / 2
   const cy = (c.y0 + c.y1) / 2
-  let best: { note: MarginNote; score: number } | undefined
+  /** `lineGap`: when the writing is a new line under the note, the space between lines that note allows. */
+  let best: { note: MarginNote; score: number; sameLine: boolean; lineGap?: number } | undefined
+  /** Notes on the cluster's line that it touches. */
+  const touching: MarginNote[] = []
+  /** Notes the writing is a new line under, and notes it sits just above. */
+  const under: MarginNote[] = []
+  const over: MarginNote[] = []
   for (const n of notes) {
     // Ink never joins a typed note.
-    if (n.page !== cluster[0].page || n.corrected || n.kind === 'drawing' || n.input === 'typed') continue
+    if (n.page !== cluster[0].page || (n.corrected && !withCorrected) || n.kind === 'drawing' || n.input === 'typed') continue
     const b = rectToBox(n.box)
     const own = n.strokeIds.map(strokeOf).filter((s): s is Stroke => !!s)
     const L = own.length ? lineHeight(own) : Math.max(n.box[3], 8)
     const last = Math.max(0, ...own.map((s) => Date.parse(s.createdAt) || 0))
     const fresh = start - last <= CARRY_ON_MS && start >= last
     const reach = fresh ? 1.6 : 1
+    const overlapY = Math.min(b.y1, c.y1) - Math.max(b.y0, c.y0)
+    const overlapX = Math.min(b.x1, c.x1) - Math.max(b.x0, c.x0)
+    const sameLine = overlapY >= Math.min(c.y1 - c.y0, L) * 0.4
     let score: number | undefined
+    let lineGap: number | undefined
     if (cx >= b.x0 && cx <= b.x1 && cy >= b.y0 && cy <= b.y1) score = 0
     else if (c.y1 - c.y0 <= L * 3) {
-      const overlapY = Math.min(b.y1, c.y1) - Math.max(b.y0, c.y0)
-      const overlapX = Math.min(b.x1, c.x1) - Math.max(b.x0, c.x0)
-      const sameLine = overlapY >= Math.min(c.y1 - c.y0, L) * 0.4
+      if (sameLine && Math.max(c.x0 - b.x1, b.x0 - c.x1) <= L * 0.3) touching.push(n)
       if (sameLine && c.x0 >= b.x1 - L * 0.5) {
         // Carrying on along the line, to the right.
         const gap = Math.max(0, c.x0 - b.x1)
         const allowed = Math.max(20, L * 2) * reach
         if (gap <= allowed) score = 0.1 + gap / allowed
       } else if (sameLine) {
-        // Ending just left of the note: only when it touches it.
+        // Ending left of the note: a first word written in front of it, a word gap away, or else
+        // only when it touches it.
         const gap = Math.max(0, b.x0 - c.x1)
-        if (gap <= L * 0.3) score = 0.5 + gap / L
+        const allowed = c.x1 - c.x0 <= L * 4 ? L * 0.9 * reach : L * 0.3
+        if (gap <= allowed) score = 0.5 + gap / allowed
       } else if (c.y0 >= b.y1 - L * 0.5 && -overlapX <= L * 0.5) {
-        // A new line below.
+        // A new line below: the space left must fit the writer's own line spacing, measured in
+        // their letter size, not the note's size, so a paragraph under a long note is a new note.
+        // Right after writing, a little more, but not the full reach allowed along a line.
         const gap = Math.max(0, c.y0 - b.y1)
-        const allowed = Math.max(10, L * 0.9) * reach
-        if (gap <= allowed) score = 0.2 + gap / allowed
+        const h = own.length ? Math.max(medianHeight(own), 5) : L / 2.5
+        const lines = own.length ? splitLines(own) : []
+        const allowed = Math.max(6, h * NEW_LINE_GAP, ownLineGap(lines) + h * 0.75) * (fresh ? 1.3 : 1)
+        if (gap <= allowed) {
+          score = 0.2 + gap / allowed
+          lineGap = Math.max(6, h * NEW_LINE_GAP, ownLineGap(lines) + h * 0.75)
+          under.push(n)
+        }
       } else if (c.y1 <= b.y0 + L * 0.5 && overlapX > 0) {
         // Above the note: only when it nearly touches it.
         const gap = Math.max(0, b.y0 - c.y1)
         const allowed = Math.max(4, L * 0.25) * reach
-        if (gap <= allowed) score = 0.6 + gap / allowed
+        if (gap <= allowed) {
+          score = 0.6 + gap / allowed
+          over.push(n)
+        }
       }
     }
     if (score === undefined) continue
     if (fresh) score -= 0.15
-    if (!best || score < best.score) best = { note: n, score }
+    if (!best || score < best.score) best = { note: n, score, sameLine, lineGap }
   }
-  return best?.note
+  if (!best) return []
+  const joined = best.note
+  // Other notes on the same line that the writing now touches: it has filled the gap between them.
+  if (best.sameLine) return [joined, ...touching.filter((n) => n !== joined)]
+  // A line written between a note above and a note below fills the gap between them: with it, the
+  // lower note is the next line of the upper one, at the upper note's own line spacing.
+  if (best.lineGap !== undefined) {
+    const next = notes.filter((n) => {
+      if (n === joined || n.page !== cluster[0].page || (n.corrected && !withCorrected) || n.kind === 'drawing' || n.input === 'typed') return false
+      const b = rectToBox(n.box)
+      const overlapX = Math.min(b.x1, c.x1) - Math.max(b.x0, c.x0)
+      return b.y0 > cy && b.y0 - c.y1 <= best.lineGap! && overlapX > 0
+    })
+    return [joined, ...next]
+  }
+  // Written touching the top of a note, and a new line under another: the same, found from below.
+  if (over.includes(joined)) return [joined, ...under.filter((n) => n !== joined)]
+  return [joined]
 }
 
 /**
@@ -523,6 +629,62 @@ function inkMiddle(s: Stroke): number {
  */
 export function splitLines(strokes: Stroke[]): Stroke[][] {
   if (strokes.length === 0) return []
+  // Lines that climb or sink across the page overlap in height from one end to the other, and no
+  // level cut parts them. They are levelled first: the slant is found, and every stroke is shifted
+  // up or down by what the slant gives at its place, for the cutting only.
+  const slant = lineSlant(strokes)
+  if (slant !== 0) {
+    const x0 = Math.min(...strokes.map((s) => boxOf(s.points).x0))
+    const original = new Map<Stroke, Stroke>()
+    const level = strokes.map((s) => {
+      const flat = { ...s, points: s.points.map(([x, y, p, t]) => [x, y - slant * (x - x0), p, t] as InkPoint) }
+      original.set(flat, s)
+      return flat
+    })
+    return splitLevelLines(level).map((line) => line.map((s) => original.get(s)!))
+  }
+  return splitLevelLines(strokes)
+}
+
+/**
+ * How much a note's lines climb (negative) or sink (positive) per unit across, or 0 for level
+ * writing and for notes too short to tell. Tried slant by slant: the right one stacks the letters of
+ * each line at one height, so the count of letters by height has the sharpest peaks.
+ */
+export function lineSlant(strokes: Stroke[]): number {
+  const h = Math.max(medianHeight(strokes), 4)
+  const letters = strokes
+    .map((s) => ({ b: boxOf(s.points), mid: inkMiddle(s) }))
+    .filter(({ b }) => !(b.y1 - b.y0 < h * 0.5 && b.x1 - b.x0 < h * 1.2))
+    .map(({ b, mid }) => ({ x: (b.x0 + b.x1) / 2, mid }))
+  if (letters.length < 12) return 0
+  const xs = letters.map((l) => l.x)
+  const x0 = Math.min(...xs)
+  if (Math.max(...xs) - x0 < h * 10) return 0
+  const sharpness = (k: number): number => {
+    const bins = new Map<number, number>()
+    for (const l of letters) {
+      const key = Math.floor((l.mid - k * (l.x - x0)) / (h / 4))
+      bins.set(key, (bins.get(key) ?? 0) + 1)
+    }
+    let sum = 0
+    for (const n of bins.values()) sum += n * n
+    return sum
+  }
+  const level = sharpness(0)
+  let best = 0
+  let bestScore = level
+  for (let i = -20; i <= 20; i++) {
+    if (i === 0) continue
+    const score = sharpness(i / 100)
+    if (score > bestScore) { best = i / 100; bestScore = score }
+  }
+  // Level unless a slant is clearly sharper: level writing must be cut exactly as before.
+  return bestScore >= level * 1.25 ? best : 0
+}
+
+/** splitLines for writing whose lines run level. */
+function splitLevelLines(strokes: Stroke[]): Stroke[][] {
   const h = Math.max(medianHeight(strokes), 4)
   const items = strokes.map((s) => {
     const b = boxOf(s.points)
@@ -911,6 +1073,15 @@ function reshapeInk(
   widthFactor: number, newId: () => string, now: string
 ): string[] {
   const r = (n: number) => Math.round(n * 100) / 100
+  // Text typed over a note belongs to its ink: found now, while the ink is still where it was typed for.
+  const typed = new Map<string, { moved: string; rest: string }>()
+  for (const n of d.annotations.marginNotes) {
+    if (n.page !== page || !n.corrected || n.math || n.pieces || !n.strokeIds.some((id) => ids.has(id))) continue
+    if (n.strokeIds.every((id) => ids.has(id))) { typed.set(n.id, { moved: n.text, rest: '' }); continue }
+    const strokes = n.strokeIds.map((id) => d.ink.strokes.find((s) => s.id === id)).filter((s): s is Stroke => !!s)
+    const split = splitTypedText(n.text, strokes, ids)
+    if (split) typed.set(n.id, split)
+  }
   d.ink.strokes = d.ink.strokes.map((s) => (ids.has(s.id)
     ? {
         ...s,
@@ -932,30 +1103,50 @@ function reshapeInk(
   for (const n of sources) {
     const rest = n.strokeIds.filter((id) => !ids.has(id)).map((id) => byId.get(id)).filter((s): s is Stroke => !!s)
     if (rest.length === 0) continue
-    const parts = clusterStrokes(rest).sort((a, b) => b.length - a.length)
+    const parts = clusterStrokes(rest, false, true).sort((a, b) => b.length - a.length)
+    const kept = typed.get(n.id)?.rest
     parts.forEach((part, i) => {
       const note = noteFor(n, i === 0 ? n.id : newId(), page, part, n.targetIds, now)
       d.annotations.marginNotes.push(note)
-      toRead.add(note.id)
+      // Typed text stays with the words left behind, as long as they are still one note.
+      if (kept && parts.length === 1) Object.assign(note, { text: kept, corrected: true })
+      else toRead.add(note.id)
     })
   }
   // The moved writing, as if just written there.
   const moved = [...sourceOf.keys()].map((id) => byId.get(id)).filter((s): s is Stroke => !!s)
-  for (const cluster of clusterStrokes(moved)) {
+  const clusters = clusterStrokes(moved, false, true)
+  for (const cluster of clusters) {
     const from = [...new Set(cluster.map((s) => sourceOf.get(s.id)!))]
-    const nearby = findNearbyNotes(cluster, d.annotations.marginNotes)
+    const strokesOf = (n: MarginNote): Stroke[] => n.strokeIds.map((id) => byId.get(id)).filter((s): s is Stroke => !!s)
+    // The text that came with the moved ink, when it is known: typed text, or a whole note's reading.
+    const all1 = from.length === 1 && from[0].strokeIds.every((id) => cluster.some((s) => s.id === id)) && cluster.length === from[0].strokeIds.length
+    const carried = clusters.length === 1 && from.length === 1 ? typed.get(from[0].id)?.moved : undefined
+    const known = carried || (all1 && !from[0].math && !from[0].pieces ? from[0].text : '')
+    // Next to notes with typed text, or carrying typed text itself, nothing is read again: the texts
+    // are put together as the ink now lies. That needs every text; without them, typed notes are left alone.
+    const around = findNearbyNotes(cluster, d.annotations.marginNotes, true)
+    const keepText = (!!carried || around.some((n) => n.corrected)) && !!known && around.length > 0 &&
+      around.every((n) => n.text.trim() && !n.math && !n.pieces)
+    const nearby = keepText ? around : around.filter((n) => !n.corrected)
     if (nearby.length) {
       const [kept, ...absorbed] = nearby
+      const text = keepText
+        ? joinNoteTexts([...nearby.map((n) => ({ box: clusterBox(strokesOf(n)), text: n.text })), { box: clusterBox(cluster), text: known }])
+        : ''
       const all = [...nearby.flatMap((n) => n.strokeIds), ...cluster.map((s) => s.id)]
       kept.strokeIds = all
       kept.box = boxToRect(clusterBox(all.map((id) => byId.get(id)).filter((s): s is Stroke => !!s)))
       kept.targetIds = [...new Set([...nearby.flatMap((n) => n.targetIds), ...from.flatMap((n) => n.targetIds)])]
-      kept.corrected = false
+      kept.corrected = keepText
       kept.updatedAt = now
       const gone = new Set(absorbed.map((n) => n.id))
       d.annotations.marginNotes = d.annotations.marginNotes.filter((n) => !gone.has(n.id))
       for (const id of gone) toRead.delete(id)
-      toRead.add(kept.id)
+      if (keepText) {
+        Object.assign(kept, { text, candidates: [], alternatives: undefined })
+        toRead.delete(kept.id)
+      } else toRead.add(kept.id)
     } else {
       // A note moved whole keeps its id, so its place in the notes pane stays.
       const whole = from.length === 1 && !d.annotations.marginNotes.some((n) => n.id === from[0].id) &&
@@ -967,10 +1158,132 @@ function reshapeInk(
       }
       const note = noteFor(from[0], whole ? from[0].id : newId(), page, cluster, [...new Set(from.flatMap((n) => n.targetIds))], now)
       d.annotations.marginNotes.push(note)
-      toRead.add(note.id)
+      // Words taken out of a note with typed text take their typed words with them.
+      if (carried) Object.assign(note, { text: carried, corrected: true })
+      else toRead.add(note.id)
     }
   }
   return [...toRead]
+}
+
+/**
+ * Which words of a note's typed text belong to the ink being moved out of it, and which stay.
+ * The text's lines are matched to the written lines, and each line's words to its ink, cut at the
+ * widest gaps. Returns null when the text and the ink do not line up (a different number of lines,
+ * or more words than strokes); the parts are then read again.
+ */
+export function splitTypedText(text: string, strokes: Stroke[], movedIds: ReadonlySet<string>): { moved: string; rest: string } | null {
+  const lines = text.split('\n').map((l) => l.trim().split(/\s+/).filter(Boolean)).filter((l) => l.length)
+  const inOrder = [...strokes].sort((a, b) => (Date.parse(a.createdAt) || 0) - (Date.parse(b.createdAt) || 0))
+  let written = splitLines(inOrder).sort((a, b) => clusterBox(a).y0 - clusterBox(b).y0)
+  if (lines.length === 1) written = [strokes]
+  if (written.length !== lines.length || lines.length === 0) return null
+  const moved: string[] = []
+  const rest: string[] = []
+  for (let k = 0; k < lines.length; k++) {
+    const words = lines[k]
+    const ink = [...written[k]].sort((a, b) => boxOf(a.points).x0 - boxOf(b.points).x0)
+    if (ink.length < words.length) return null
+    // The gap before each stroke, measured from the furthest ink so far, so a dot or a crossbar
+    // written over a letter opens no gap. The widest gaps are the spaces between the words.
+    let edge = -Infinity
+    const gaps = ink.map((s, i) => {
+      const b = boxOf(s.points)
+      const gap = i === 0 ? -Infinity : b.x0 - edge
+      edge = Math.max(edge, b.x1)
+      return { i, gap }
+    })
+    const cuts = new Set(gaps.slice(1).sort((a, b) => b.gap - a.gap).slice(0, words.length - 1).map((g) => g.i))
+    const groups: Stroke[][] = []
+    ink.forEach((s, i) => { if (i === 0 || cuts.has(i)) groups.push([]); groups[groups.length - 1].push(s) })
+    if (groups.length !== words.length) return null
+    const m: string[] = []
+    const r: string[] = []
+    groups.forEach((g, i) => (g.filter((s) => movedIds.has(s.id)).length * 2 > g.length ? m : r).push(words[i]))
+    if (m.length) moved.push(m.join(' '))
+    if (r.length) rest.push(r.join(' '))
+  }
+  return { moved: moved.join('\n'), rest: rest.join('\n') }
+}
+
+/**
+ * The texts of notes that have become one note, put together as their ink lies: side by side on a
+ * line they read left to right with a space between; otherwise top to bottom, a line each. A piece
+ * on the last line of a longer note carries that line on, and one before its first line starts it.
+ */
+export function joinNoteTexts(parts: { box: Box; text: string }[]): string {
+  const sorted = parts.filter((p) => p.text.trim()).sort((a, b) => a.box.y0 - b.box.y0 || a.box.x0 - b.box.x0)
+  if (sorted.length === 0) return ''
+  let acc = { box: { ...sorted[0].box }, text: sorted[0].text.trim() }
+  for (const p of sorted.slice(1)) {
+    const text = p.text.trim()
+    const accLines = acc.text.split('\n')
+    const lineH = (acc.box.y1 - acc.box.y0) / accLines.length
+    const mid = (p.box.y0 + p.box.y1) / 2
+    const single = !text.includes('\n')
+    const onLast = single && mid >= acc.box.y1 - lineH && mid <= acc.box.y1
+    const onFirst = single && mid >= acc.box.y0 && mid <= acc.box.y0 + lineH
+    if (onLast && p.box.x0 >= (accLines.length > 1 ? acc.box.x0 : (acc.box.x0 + acc.box.x1) / 2)) {
+      acc.text = `${acc.text} ${text}`
+    } else if (onFirst && p.box.x1 <= (acc.box.x0 + acc.box.x1) / 2) {
+      acc.text = `${text} ${acc.text}`
+    } else if (onLast && accLines.length === 1) {
+      acc.text = p.box.x0 < acc.box.x0 ? `${text} ${acc.text}` : `${acc.text} ${text}`
+    } else {
+      acc.text = `${acc.text}\n${text}`
+    }
+    acc = { box: unionBoxes([acc.box, p.box]), text: acc.text }
+  }
+  return acc.text
+}
+
+/**
+ * After a whole note was moved: if it now sits where writing would carry on another note (next to
+ * it on its line, or as its next line), the two become one note, as if it had been written there.
+ * Text typed over either note is kept: the two texts are put together as the ink lies, and nothing
+ * is read again. Returns the note that took it in, and whether it must be read again.
+ */
+export function joinMovedNote(d: InkDoc, noteId: string, now: string): { into: string; read: boolean } | undefined {
+  const moved = d.annotations.marginNotes.find((n) => n.id === noteId)
+  if (!moved || moved.kind === 'drawing' || moved.input === 'typed') return undefined
+  const byId = new Map(d.ink.strokes.map((s) => [s.id, s]))
+  const strokesOf = (n: MarginNote): Stroke[] => n.strokeIds.map((id) => byId.get(id)).filter((s): s is Stroke => !!s)
+  const strokes = strokesOf(moved)
+  if (strokes.length === 0) return undefined
+  const plain = (n: MarginNote): boolean => !!n.text.trim() && !n.math && !n.pieces
+  const find = (withTyped: boolean): MarginNote[] => {
+    const others = d.annotations.marginNotes.filter((n) => n !== moved && n.page === moved.page && (withTyped || !n.corrected))
+    // Either way round: the moved note carries on the other, or the other carries on the moved note.
+    const join = notesToJoin(strokes, others, (id) => byId.get(id), Number.POSITIVE_INFINITY, withTyped)
+    if (join.length) return join
+    return others.filter((n) => {
+      if (n.kind === 'drawing' || n.input === 'typed') return false
+      const own = strokesOf(n)
+      return own.length > 0 && notesToJoin(own, [moved], (id) => byId.get(id), Number.POSITIVE_INFINITY, true).length > 0
+    }).slice(0, 1)
+  }
+  let join = find(true)
+  // With typed text on either side the texts are joined, which needs all of them; else typed notes stay out of it.
+  const keepText = join.length > 0 && (moved.corrected || join.some((n) => n.corrected)) && plain(moved) && join.every(plain)
+  if (!keepText) {
+    if (moved.corrected) return undefined
+    join = find(false)
+  }
+  if (join.length === 0) return undefined
+  const [kept, ...absorbed] = join
+  const text = keepText
+    ? joinNoteTexts([...join, moved].map((n) => ({ box: clusterBox(strokesOf(n)), text: n.text })))
+    : ''
+  const gone = new Set([moved.id, ...absorbed.map((n) => n.id)])
+  const all = [...join.flatMap((n) => n.strokeIds), ...moved.strokeIds]
+  kept.strokeIds = all
+  kept.box = boxToRect(clusterBox(all.map((id) => byId.get(id)).filter((s): s is Stroke => !!s)))
+  kept.targetIds = [...new Set([...join.flatMap((n) => n.targetIds), ...moved.targetIds])]
+  kept.corrected = keepText
+  kept.updatedAt = now
+  if (keepText) Object.assign(kept, { text, candidates: [], alternatives: undefined })
+  d.annotations.marginNotes = d.annotations.marginNotes.filter((n) => !gone.has(n.id))
+  return { into: kept.id, read: !keepText }
 }
 
 /** Removes strokes; notes keep what is left, and a note left with nothing goes. Returns the notes to read again. */

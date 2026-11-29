@@ -170,6 +170,12 @@ export class WindowsInkEngine implements RecognitionEngine {
     }
   }
 
+  /** The words among these that the system's spell checker knows, as written. */
+  async spell(words: string[]): Promise<Set<string>> {
+    const r = await this.call({ method: 'spell', words: [...new Set(words)] })
+    return new Set(r.ok ? ((r.valid as string[]) ?? []) : [])
+  }
+
   /** Spell-checks the words of a single-language reading, to tell real words from maths. */
   private async markReal(words: RecognizedWord[], vocabulary: string[]): Promise<RecognizedWord[]> {
     const list = [...new Set(words.flatMap((w) => rawWordsIn(w.text)))]

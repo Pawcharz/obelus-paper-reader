@@ -1,0 +1,15 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>MathJax CHTML report</title>
+<script>
+window.MathJax = { tex: { inlineMath: [['$', '$'], ['\\(', '\\)']] }, options: { enableMenu: false } };
+</script>
+<!-- Loaded from a file, so it stays CHTML (only CDN copies are swapped for SVG): the equations print as pictures. -->
+<script defer src="../../../node_modules/mathjax/es5/tex-chtml.js"></script>
+</head><body>
+<h1>MathJax CHTML report</h1>
+<p>Noise is drawn as $\varepsilon \sim \mathcal{N}(0, I)$ at every step.</p>
+$$ e_i = \sum_{j \le k} f_i^{(j)} $$
+<p>The weighted error, a sum with limits and a fraction inside brackets:</p>
+$$ L(\theta) = \frac{1}{N} \sum_{n=1}^{N} w_n \left( \frac{y_n - f_\theta(x_n)}{\sigma_n} \right)^2 \tag{2} $$
+<p>Plain text after the maths.</p>
+</body></html>

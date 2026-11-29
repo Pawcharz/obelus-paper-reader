@@ -68,6 +68,17 @@ describe('mixed notes', () => {
     expect(judgeWords(strokes, ws)[0].map((j) => j.kind)).toEqual(['math', 'math', 'math', 'text'])
   })
 
+  it('a remark in brackets with a formula in it is not a formula as a whole', () => {
+    // 26 Nov: "pose (now at t=1)" was read "(now at 4=1)" and all of it turned into maths.
+    const pose = word(0, 4), now = word(45, 4), at = word(90, 2), eq = word(115, 4)
+    const ws = [w(0, 'pose', 0, 34, true), w(0, '(now', 45, 79, false), w(0, 'at', 90, 106, true), w(0, '4=1)', 115, 149, false)]
+    expect(judgeWords([...pose, ...now, ...at, ...eq], ws)[0].map((j) => [j.word.text, j.kind]))
+      .toEqual([['pose', 'text'], ['(now', 'text'], ['at', 'text'], ['4=1)', 'math']])
+    // Maths read as letters is still one formula: "(s_t; s_{t-1})" comes back as "(sec" and "te)".
+    const ms = [w(0, 'pose', 0, 34, true), w(0, '(sec', 45, 79, false), w(0, 'te)', 90, 115, false)]
+    expect(judgeWords([...pose, ...now, ...at], ms)[0].map((j) => j.kind)).toEqual(['text', 'math', 'math'])
+  })
+
   it('your choice wins over the automatic label', () => {
     const forced = forceKind(undefined, tight.map((s) => s.id), 'math')
     expect(judgeWords(strokes, words, forced)[0][3].kind).toBe('math')
@@ -206,5 +217,76 @@ describe('rules tuned on synthetic mixed notes', () => {
     const one = stroke([[84, -14], [84, -4]]), bar = stroke([[78, -1], [92, -1.2]]), two = stroke([[80, 2], [88, 2], [80, 11], [88, 11]])
     const judged = judgeWords([...line, one, bar, two], [w(0, 'the', 0, 26, true), w(0, 'from', 40, 75, true), w(0, 'I', 78, 92, true)])
     expect(judged[0][2].kind).toBe('math')
+  })
+})
+
+/**
+ * Issue #10: garbage from the text reader scored as maths. When two written lines get mixed, Windows
+ * Ink returns noise such as `Hin"e'us` or `te*;"%".`; the merged ink spans two lines, so it also looks
+ * "tall" with "scripts". Those words, and the words next to them, must stay text. Readings are copied
+ * from usage-2026-11-26.jsonl (notes m_mwxkzfr1shl43se9 and m_mwxl48l7a4rejve8).
+ */
+describe('recognizer garbage is not maths (#10)', () => {
+  const kinds = (all: Stroke[], ws: RecognizedWord[]) => judgeWords(all, ws)[0].map((j) => [j.word.text, j.kind])
+  /** Ink of a word read from two mixed lines: letters, a stroke reaching across both lines, a mark below. */
+  const mixedInk = (x: number, letters: number) => [
+    ...word(x, letters),
+    stroke([[x + letters * 9, -8], [x + letters * 9 + 2, 7], [x + letters * 9 + 4, 22]]),
+    stroke([[x + letters * 9 + 6, 11], [x + letters * 9 + 9, 13], [x + letters * 9 + 10, 15]])
+  ]
+  const garbage = ['Hin"e\'us', 'Hesn"e\'us', 'te*;"%".', '"pm?e",uld"hat""about', '"pm?hen",uldw"k\'at""about',
+    '(1."ina"istidin\'ie"."idgge"', 'o"t\'m', 's&„ld', 'Lo"in"a\'te";', '(I""a"sión"!"o*"aićgge"']
+
+  it('the reading of a garbled word is not maths evidence', () => {
+    for (const t of garbage) {
+      const r = readingScore({ line: 0, text: t, real: false })
+      expect(r.signals, t).toContain('garbled reading')
+      expect(r.score, t).toBeLessThan(0)
+    }
+  })
+
+  it('a garbled word stays text even when its ink looks tall and scripted', () => {
+    // Line 2 of m_mwxkzfr1shl43se9: "Hin"e'us tokens)" (really two lines of text mixed).
+    const lead = word(0, 3), g = mixedInk(40, 6), tokens = word(120, 6)
+    const ws = [w(0, 'The', 0, 26, true), w(0, 'Hin"e\'us', 40, 110, false), w(0, 'tokens)', 120, 172, true)]
+    const judged = judgeWords([...lead, ...g, ...tokens], ws)[0]
+    expect(judged.map((j) => j.kind)).toEqual(['text', 'text', 'text'])
+    expect(judged[1].signals).toContain('garbled reading')
+    expect(planPieces([judged])).toBeNull()
+  })
+
+  it('a line of garbage and words is left as text, neighbours included', () => {
+    // m_mwxl48l7a4rejve8, seq 1066: te*;"%". w "pm?e",uld"hat""about ime (Animator sets handle
+    const a = mixedInk(0, 4), b = word(50, 1), c = mixedInk(70, 10), d = word(180, 3), e = word(215, 8), f = word(300, 4)
+    const ws = [w(0, 'te*;"%".', 0, 46, false), w(0, 'w', 50, 58, true), w(0, '"pm?e",uld"hat""about', 70, 170, false),
+      w(0, 'ime', 180, 206, true), w(0, '(Animator', 215, 288, true), w(0, 'sets', 300, 335, true)]
+    const judged = judgeWords([...a, ...b, ...c, ...d, ...e, ...f], ws)
+    expect(judged[0].map((j) => j.kind)).toEqual(['text', 'text', 'text', 'text', 'text', 'text'])
+    expect(planPieces(judged)).toBeNull()
+  })
+
+  it('lone quotes and sentence marks are not maths through their ink', () => {
+    // seq 1183: "!" and '"' read on their own from mixed lines scored 1.5 from ink alone.
+    const lead = word(0, 4), bang = mixedInk(45, 0), quote = mixedInk(65, 0), tail = word(90, 5)
+    const ws = [w(0, 'about', 0, 35, true), w(0, '!', 45, 56, false), w(0, '"', 65, 76, false), w(0, 'trame', 90, 134, true)]
+    expect(kinds([...lead, ...bang, ...quote, ...tail], ws).map((k) => k[1])).toEqual(['text', 'text', 'text', 'text'])
+  })
+
+  it('a word still being written, ending in a hyphen, is text despite a tall letter', () => {
+    // m_mwxl1klcjaw5zl8d, seq 727: "approach-" (later "approach-like") scored 1.5 on "tall symbol".
+    const lead = word(0, 8), ap = mixedInk(80, 7)
+    const judged = judgeWords([...lead, ...ap], [w(0, 'Standard', 0, 70, true), w(0, 'approach-', 80, 150, false)])[0]
+    expect(judged.map((j) => [j.word.text, j.kind])).toEqual([['Standard', 'text'], ['approach-', 'text']])
+  })
+
+  it('guardrail: real maths next to garbage is still maths', () => {
+    const a = word(0, 3), m = mixedInk(40, 5), g = mixedInk(110, 5), t = word(180, 4)
+    const ws = [w(0, 'the', 0, 26, true), w(0, 'p(x)=1', 40, 100, false), w(0, 'Hin"e\'us', 110, 170, false), w(0, 'here', 180, 215, true)]
+    expect(kinds([...a, ...m, ...g, ...t], ws).map((k) => k[1])).toEqual(['text', 'math', 'text', 'text'])
+    // Maths readings that only look odd stay maths evidence: primes, ranges, glued function names.
+    // The last four are Windows Ink readings of handwritten equations (lab/equation-recognition/benchmark/mixed-synthetic-*-ink.json).
+    for (const t of ["f'(x)", '(o1:T|a1:T)', 'sin?0', 'x-7', '&(X;Q(P:B))', 'I-."*x*x', 'Q(X;R(*in);B1|^?', 's&~p(s+1hr)']) {
+      expect(readingScore({ line: 0, text: t, real: false }).signals, t).not.toContain('garbled reading')
+    }
   })
 })

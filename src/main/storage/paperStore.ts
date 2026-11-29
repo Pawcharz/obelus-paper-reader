@@ -11,6 +11,7 @@ import {
   SideNote
 } from '../../shared/types'
 import { folderNameFor, newId, safeSegment } from '../../shared/ids'
+import { Answer, answerFromData } from '../../shared/answers'
 import { exists, moveFile, readJson, withRetry, writeAtomic } from './atomic'
 import { parseFrontmatter, renderFrontmatter } from './frontmatter'
 
@@ -301,6 +302,42 @@ export class PaperStore {
     await writeAtomic(path, renderFrontmatter(front as Record<string, unknown>, body))
   }
 
+  /**
+   * The answers and comments an agent wrote for this person: every Markdown file in the layer's
+   * `answers/` folder. A file that cannot be read is skipped; one with odd contents is still listed.
+   */
+  async listAnswers(paperId: string, authorId: string): Promise<Answer[]> {
+    const entry = await this.require(paperId)
+    const dir = join(this.layerDir(entry, authorId), 'answers')
+    let files: string[] = []
+    try {
+      files = await fs.readdir(dir)
+    } catch {
+      return []
+    }
+    const answers: Answer[] = []
+    for (const f of files.sort()) {
+      if (!f.endsWith('.md')) continue
+      const path = join(dir, f)
+      try {
+        const text = await withRetry(() => fs.readFile(path, 'utf8'))
+        const time = (await fs.stat(path)).mtime.toISOString()
+        const { data, body } = parseFrontmatter(text)
+        answers.push(answerFromData(data, body, path, time))
+      } catch {
+        /* removed between readdir and read */
+      }
+    }
+    return answers
+  }
+
+  /** Checks an answer file belongs to this workspace and is one, before it goes to the Recycle Bin. */
+  answerPath(path: string): string {
+    this.assertInside(path)
+    if (!/\/people\/[^/]+\/answers\/[^/]+\.md$/i.test(path.replace(/\\/g, '/'))) throw new Error('Not an answer file')
+    return path
+  }
+
   /** Checks a side note path belongs to this workspace, before it is moved to the Recycle Bin. */
   sideNotePath(path: string): string {
     this.assertInside(path)
@@ -447,6 +484,8 @@ export class PaperStore {
     if (annotations) parts.push(...annotations.marginNotes.map((n) => n.text))
     const notes = await this.listSideNotes(meta.id).catch(() => [] as SideNote[])
     parts.push(...notes.flatMap((n) => [n.title, n.body]))
+    const answers = await this.listAnswers(meta.id, authorId).catch(() => [] as Answer[])
+    parts.push(...answers.map((a) => a.body))
     return parts.join('\n').toLowerCase()
   }
 }

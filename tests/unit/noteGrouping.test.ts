@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { classifyPenTouch, clusterStrokes, noteToJoin } from '../../src/shared/inkLogic'
+import { classifyPenTouch, clusterStrokes, joinMovedNote, joinNoteTexts, moveInk, noteToJoin, notesToJoin, splitTypedText } from '../../src/shared/inkLogic'
 import { InkPoint, MarginNote, Stroke } from '../../src/shared/types'
 
 // Cases from the 14–15 Nov reading logs (PlaNet, pp. 1–3), in page units.
@@ -54,7 +54,7 @@ describe('which note new writing carries on', () => {
     const notes = [noteOf('UP', up), noteOf('LOW', low)]
     expect(noteToJoin(inside, notes, lookup([...up, ...low]), startOf(inside))?.id).toBe('LOW')
   })
-  it('never joins two notes: a line between two stacked notes carries on the one above', () => {
+  it('a line between two stacked notes carries on the one above first', () => {
     const up = word('u', 0, 100, 6, 0)
     const low = word('l', 0, 150, 6, 10)
     const mid = word('n', 0, 124, 5, 60)
@@ -87,6 +87,135 @@ describe('which note new writing carries on', () => {
     const a = word('a', 0, 100, 3, 0)
     const far = word('f', 0, 300, 3, 2)
     expect(noteToJoin(far, [noteOf('A', a)], lookup(a), startOf(far))).toBeUndefined()
+  })
+})
+
+/**
+ * A word of handwriting, 9 units a letter: x-height letters 8 tall, with an ascender (from y - 10)
+ * and a descender (to y + 16) among them, so its line is 26 tall like real writing.
+ */
+const script = (p: string, x: number, y: number, n: number, t: number) =>
+  Array.from({ length: n }, (_, i) => {
+    const [top, h] = i % 5 === 1 ? [y - 10, 18] : i % 5 === 3 ? [y, 16] : [y, 8]
+    return glyph(`${p}${i}`, x + i * 9, top, t + i * 0.3, h)
+  })
+/** Writing added batch by batch, as the reader does: each carries on the notes it joins, or starts one. */
+const write = (batches: Stroke[][]) => {
+  let notes: MarginNote[] = []
+  const all = lookup(batches.flat())
+  batches.forEach((strokes, i) => {
+    const join = notesToJoin(strokes, notes, all, startOf(strokes))
+    if (join.length === 0) { notes.push(noteOf(`n${i}`, strokes)); return }
+    const [kept, ...absorbed] = join
+    notes = notes.filter((n) => !absorbed.includes(n))
+    Object.assign(kept, noteOf(kept.id, [...join.flatMap((n) => n.strokeIds), ...strokes.map((s) => s.id)].map((id) => all(id)!)))
+  })
+  return notes
+}
+
+describe('a gap between paragraphs (#7)', () => {
+  // Four lines 30 apart: 4 units between one line's tails and the next line's ascenders.
+  const para = [100, 130, 160, 190].flatMap((y, k) => script(`p${k}`, 0, y, 12, k * 5))
+  const last = startOf(para) + 20_000
+  it('starts a new note for a paragraph written well below the note, however large it is', () => {
+    // 22 units of clear space: five times the writer's own spacing, but less than a line's height.
+    const next = script('q', 0, 238, 12, 600)
+    expect(noteToJoin(next, [noteOf('P', para)], lookup(para), startOf(next))).toBeUndefined()
+    // Even straight after the paragraph above.
+    expect(noteToJoin(next, [noteOf('P', para)], lookup(para), last)).toBeUndefined()
+  })
+  it('still carries on the note with a line at the writer\'s own spacing', () => {
+    const next = script('q', 0, 220, 12, 600)
+    expect(noteToJoin(next, [noteOf('P', para)], lookup(para), startOf(next))?.id).toBe('P')
+  })
+})
+
+describe('a first word written in front of a note (#8)', () => {
+  // "eights" first, then "Loss" in front of it, 30 units away, then the "W" in the gap.
+  const eights = script('e', 100, 100, 6, 0)
+  const W = [glyph('w', 88, 100, 6, 8)]
+  it('carries on the note right after writing it', () => {
+    const loss = script('l', 35, 100, 4, 2)
+    expect(noteToJoin(loss, [noteOf('E', eights)], lookup(eights), startOf(loss))?.id).toBe('E')
+    expect(write([eights, loss, W.map((s) => ({ ...s, createdAt: at(4) }))])).toHaveLength(1)
+  })
+  it('ends up one note even long after, once the gap between the words is written in', () => {
+    const loss = script('l', 35, 100, 4, 600)
+    const notes = write([eights, loss, W.map((s) => ({ ...s, createdAt: at(603) }))])
+    expect(notes).toHaveLength(1)
+    expect(notes[0].strokeIds).toHaveLength(11)
+  })
+  it('a line written between two stacked notes makes them one note, when it leaves them a line apart', () => {
+    // 27 Nov: "let's see if they connect" written between a paragraph and "Another curiosity" under it.
+    const above = script('a', 0, 70, 6, 0)
+    const below = script('b', 0, 130, 6, 0)
+    const line = script('c', 0, 100, 6, 600)
+    const notes = write([above, below, line])
+    expect(notes).toHaveLength(1)
+    expect(notes[0].strokeIds).toHaveLength(18)
+  })
+  it('but not when the lower note is still a paragraph gap away', () => {
+    const above = script('a', 0, 70, 6, 0)
+    const below = script('b', 0, 190, 6, 0)
+    const line = script('c', 0, 100, 6, 600)
+    const notes = write([above, below, line])
+    expect(notes).toHaveLength(2)
+    expect(notes.find((n) => n.strokeIds.includes('c0'))?.strokeIds).toContain('a0')
+  })
+  it('nor when the lower note is off to the side', () => {
+    const above = script('a', 0, 70, 6, 0)
+    const below = script('b', 300, 130, 6, 0)
+    const line = script('c', 0, 100, 6, 600)
+    expect(write([above, below, line])).toHaveLength(2)
+  })
+})
+
+describe('a note moved next to another (27 Nov)', () => {
+  const doc = (groups: Record<string, Stroke[]>, extra: Record<string, Partial<MarginNote>> = {}) => ({
+    ink: { strokes: Object.values(groups).flat() },
+    annotations: { marginNotes: Object.entries(groups).map(([id, s]) => noteOf(id, s, extra[id])) }
+  })
+  it('becomes part of it when dropped a word gap after it on its line', () => {
+    // "loss", and "weight" dragged to 10 units after it.
+    const d = doc({ LOSS: script('l', 0, 100, 4, 0), WEIGHT: script('w', 46, 101, 6, 30) })
+    expect(joinMovedNote(d, 'WEIGHT', at(60))).toEqual({ into: 'LOSS', read: true })
+    expect(d.annotations.marginNotes).toHaveLength(1)
+    expect(d.annotations.marginNotes[0].strokeIds).toHaveLength(10)
+    expect(d.annotations.marginNotes[0].box[2]).toBeGreaterThan(90)
+  })
+  it('becomes part of it when dropped in front of it, or as its next line', () => {
+    const front = doc({ WEIGHT: script('w', 46, 100, 6, 0), LOSS: script('l', 0, 101, 4, 30) })
+    expect(joinMovedNote(front, 'LOSS', at(60))?.into).toBe('WEIGHT')
+    const under = doc({ TOP: script('t', 0, 100, 8, 0), NEXT: script('n', 0, 124, 8, 30) })
+    expect(joinMovedNote(under, 'NEXT', at(60))?.into).toBe('TOP')
+    expect(under.annotations.marginNotes).toHaveLength(1)
+  })
+  it('stays a note of its own when dropped well away', () => {
+    const d = doc({ LOSS: script('l', 0, 100, 4, 0), WEIGHT: script('w', 160, 100, 6, 30) })
+    expect(joinMovedNote(d, 'WEIGHT', at(60))).toBeUndefined()
+    expect(d.annotations.marginNotes).toHaveLength(2)
+  })
+  it('keeps typed text: the two texts are put together as the ink lies, and nothing is read again', () => {
+    const moved = doc({ LOSS: script('l', 0, 100, 4, 0), WEIGHT: script('w', 46, 101, 6, 30) }, { LOSS: { text: 'loss' }, WEIGHT: { text: 'Weight', corrected: true } })
+    expect(joinMovedNote(moved, 'WEIGHT', at(60))).toEqual({ into: 'LOSS', read: false })
+    expect(moved.annotations.marginNotes).toHaveLength(1)
+    expect(moved.annotations.marginNotes[0]).toMatchObject({ text: 'loss Weight', corrected: true })
+    const other = doc({ LOSS: script('l', 0, 100, 4, 0), WEIGHT: script('w', 46, 101, 6, 30) }, { LOSS: { text: 'Loss', corrected: true }, WEIGHT: { text: 'weight' } })
+    expect(joinMovedNote(other, 'WEIGHT', at(60))).toEqual({ into: 'LOSS', read: false })
+    expect(other.annotations.marginNotes[0]).toMatchObject({ text: 'Loss weight', corrected: true })
+    const under = doc({ TOP: script('t', 0, 100, 8, 0), NEXT: script('n', 0, 124, 8, 30) }, { TOP: { text: 'first line', corrected: true }, NEXT: { text: 'second' } })
+    expect(joinMovedNote(under, 'NEXT', at(60))?.read).toBe(false)
+    expect(under.annotations.marginNotes[0].text).toBe('first line\nsecond')
+  })
+  it('leaves a typed note alone when the other note has no text yet to join it with', () => {
+    const d = doc({ LOSS: script('l', 0, 100, 4, 0), WEIGHT: script('w', 46, 101, 6, 30) }, { LOSS: { text: '' }, WEIGHT: { text: 'Weight', corrected: true } })
+    expect(joinMovedNote(d, 'WEIGHT', at(60))).toBeUndefined()
+    expect(d.annotations.marginNotes).toHaveLength(2)
+  })
+  it('keeps the links of both notes', () => {
+    const d = doc({ LOSS: script('l', 0, 100, 4, 0), WEIGHT: script('w', 46, 101, 6, 30) }, { LOSS: { targetIds: ['t1'] }, WEIGHT: { targetIds: ['t2'] } })
+    joinMovedNote(d, 'WEIGHT', at(60))
+    expect(d.annotations.marginNotes[0].targetIds.sort()).toEqual(['t1', 't2'])
   })
 })
 
@@ -123,5 +252,68 @@ describe('touches while writing (14 Nov 23:41)', () => {
   it('makes a slow tiny touch far from any writing a tap, not a note', () => {
     const slow: InkPoint[] = [[400, 600, 0.5, 0], [403, 602, 0.5, 300]]
     expect(classifyPenTouch({ ...base, points: slow, writing: words, writingMs: 4000 })).toBe('tap')
+  })
+})
+
+describe('typed text when ink is moved (27 Nov)', () => {
+  // "Let's try it" with "try" typed over as "dry": three words on a line, 25 and 23 units apart.
+  const lets = script('a', 0, 100, 5, 0)
+  const tryIt = [...script('b', 66, 100, 3, 3), ...script('c', 114, 100, 2, 5)]
+  const make = () => ({
+    ink: { strokes: [...lets, ...tryIt] },
+    annotations: { marginNotes: [noteOf('N', [...lets, ...tryIt], { text: "Let's dry it", corrected: true })] }
+  })
+  const ids = new Set(tryIt.map((s) => s.id))
+  it('finds which typed words belong to which ink', () => {
+    expect(splitTypedText("Let's dry it", [...lets, ...tryIt], ids)).toEqual({ moved: 'dry it', rest: "Let's" })
+    expect(splitTypedText("Let's dry it", [...lets, ...tryIt], new Set(lets.map((s) => s.id)))).toEqual({ moved: "Let's", rest: 'dry it' })
+    // Two typed lines over one written line do not line up.
+    expect(splitTypedText("Let's\ndry it", [...lets, ...tryIt], ids)).toBeNull()
+    // Two lines: each line's words go with that line's ink.
+    const second = script('d', 0, 130, 4, 10)
+    expect(splitTypedText("Let's dry it\nnow", [...lets, ...tryIt, ...second], new Set(second.map((s) => s.id)))).toEqual({ moved: 'now', rest: "Let's dry it" })
+  })
+  it('words moved away take their typed text, and the rest keeps its own; nothing is read again', () => {
+    const d = make()
+    let n = 0
+    const toRead = moveInk(d, 0, ids, 300, 0, () => `new${++n}`, at(60))
+    expect(toRead).toEqual([])
+    const notes = d.annotations.marginNotes
+    expect(notes).toHaveLength(2)
+    expect(notes.find((x) => x.id === 'N')).toMatchObject({ text: "Let's", corrected: true })
+    expect(notes.find((x) => x.id !== 'N')).toMatchObject({ text: 'dry it', corrected: true })
+  })
+  it('moved back, the note reads as typed again', () => {
+    const d = make()
+    let n = 0
+    moveInk(d, 0, ids, 300, 0, () => `new${++n}`, at(60))
+    const toRead = moveInk(d, 0, ids, -300, 0, () => `new${++n}`, at(90))
+    expect(toRead).toEqual([])
+    expect(d.annotations.marginNotes).toHaveLength(1)
+    expect(d.annotations.marginNotes[0]).toMatchObject({ text: "Let's dry it", corrected: true })
+    expect(d.annotations.marginNotes[0].strokeIds).toHaveLength(10)
+  })
+  it('moved away with Select ink and dragged back by the grip, it also reads as typed', () => {
+    const d = make()
+    let n = 0
+    moveInk(d, 0, ids, 300, 0, () => `new${++n}`, at(60))
+    const away = d.annotations.marginNotes.find((x) => x.id !== 'N')!
+    d.ink.strokes = d.ink.strokes.map((s) => (ids.has(s.id) ? { ...s, points: s.points.map(([x, y, p, t]) => [x - 300, y, p, t] as InkPoint) } : s))
+    away.box = [away.box[0] - 300, away.box[1], away.box[2], away.box[3]]
+    expect(joinMovedNote(d, away.id, at(90))).toEqual({ into: 'N', read: false })
+    expect(d.annotations.marginNotes[0].text).toBe("Let's dry it")
+  })
+  it('a note that was only read, not typed, is read again as before', () => {
+    const d = make()
+    Object.assign(d.annotations.marginNotes[0], { text: "Let's try it", corrected: false })
+    let n = 0
+    expect(moveInk(d, 0, ids, 300, 0, () => `new${++n}`, at(60))).toHaveLength(2)
+  })
+  it('puts texts together by where the ink lies', () => {
+    const box = (x0: number, y0: number, x1: number, y1: number) => ({ x0, y0, x1, y1 })
+    expect(joinNoteTexts([{ box: box(60, 100, 120, 115), text: 'dry it' }, { box: box(0, 100, 45, 115), text: "Let's" }])).toBe("Let's dry it")
+    expect(joinNoteTexts([{ box: box(0, 100, 120, 115), text: 'one' }, { box: box(0, 124, 120, 139), text: 'two' }])).toBe('one\ntwo')
+    // A word dropped after the last line of a two-line note carries that line on.
+    expect(joinNoteTexts([{ box: box(0, 100, 120, 140), text: 'one\ntwo' }, { box: box(130, 124, 170, 139), text: 'three' }])).toBe('one\ntwo three')
   })
 })

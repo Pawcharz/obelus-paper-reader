@@ -3,15 +3,15 @@ import katex from 'katex'
 import 'katex/dist/katex.min.css'
 import { splitDollarMath } from '../shared/typedNotes'
 
-/** Splits text into plain parts and $…$ maths parts. */
-function pieces(text: string, pandoc = false): { math: boolean; text: string }[] {
+/** Splits text into plain parts and $…$ maths parts; $$…$$ (an equation quoted from a report) is display maths. */
+function pieces(text: string, pandoc = false): { math: boolean; text: string; display?: boolean }[] {
   if (pandoc) return splitDollarMath(text)
-  const out: { math: boolean; text: string }[] = []
-  const re = /\$([^$]+)\$/g
+  const out: { math: boolean; text: string; display?: boolean }[] = []
+  const re = /\$\$([^$]+)\$\$|\$([^$]+)\$/g
   let last = 0
   for (let m = re.exec(text); m; m = re.exec(text)) {
     if (m.index > last) out.push({ math: false, text: text.slice(last, m.index) })
-    out.push({ math: true, text: m[1] })
+    out.push(m[1] !== undefined ? { math: true, text: m[1], display: true } : { math: true, text: m[2] })
     last = m.index + m[0].length
   }
   if (last < text.length) out.push({ math: false, text: text.slice(last) })
@@ -29,7 +29,7 @@ export const MathText = memo(function MathText({ text, className, pandoc }: { te
         if (!p.math) return <span key={i}>{p.text}</span>
         let html = ''
         try {
-          html = katex.renderToString(p.text, { throwOnError: true, displayMode: false })
+          html = katex.renderToString(p.text, { throwOnError: true, displayMode: !!p.display })
         } catch {
           // Maths that could not be rebuilt cleanly is shown as its LaTeX source.
           return <code key={i}>{p.text}</code>

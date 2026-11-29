@@ -119,7 +119,8 @@ export class ModelStore {
 
   async status(id: ModelPackId): Promise<ModelStatus> {
     const pack = MODEL_PACKS[id]
-    const base = { id, title: pack.title, purpose: pack.purpose, credit: pack.credit }
+    const platform = (this.o.platform ?? process.platform) as NodeJS.Platform
+    const base = { id, title: pack.title, purpose: pack.purposeOn?.[platform] ?? pack.purpose, credit: pack.credit }
     if (!this.build || !pack.platforms.includes((this.o.platform ?? process.platform) as NodeJS.Platform)) {
       return { ...base, state: 'unsupported', bytes: 0, done: 0 }
     }

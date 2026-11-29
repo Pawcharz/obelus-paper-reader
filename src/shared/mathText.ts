@@ -244,13 +244,129 @@ function balance(tex: string): string {
   return depth === 0 ? tex : tex.replace(/\\(left|right)(?=[(\[|.]|\\[a-zA-Z{}|]|\))/g, '')
 }
 
+/**
+ * Whether text is LaTeX source rather than drawn symbols. PDFs made from HTML reports carry each
+ * equation's LaTeX as text (`$x_t$`, `$$\frac{a}{b}$$`); that is kept as written, not rebuilt.
+ */
+export function isLatexSource(text: string): boolean {
+  return /(^|\s)\$|\$(\s|$)/.test(text) || /\\[A-Za-z]+/.test(text) || /[_^]\{?[A-Za-z0-9]/.test(text)
+}
+
 /** LaTeX for circled maths. */
 export function wordsToLatex(words: Word[]): string {
+  const text = joinLatex(words).trim()
+  // The equation's number is kept apart (Target.equation), as for maths rebuilt from symbols.
+  if (isLatexSource(text)) return text.replace(/^\$+|\$+$/g, '').replace(/\\tag\*?\{[^{}]*\}/g, '').trim()
   return balance(parse(glyphsOf(words)).replace(/\s+/g, ' ').trim())
 }
 
 const STRONG = /[=+−×·÷∑∏∫∂∇√∞≤≥≈≠≡∝∈∉⊂⊆⊃∪∩∀∃→←↦⇒⇔^_|‖⟨⟩{}[\]Ͱ-Ͽ∀-⋿⟀-⟯⦀-⫿\u0000-\u001f]|[\u{1d400}-\u{1d7ff}]/u
 const NEUTRAL = /^[\d.,;:()=+\-−'’/]+$/
+
+/**
+ * When words[start] opens LaTeX written out as text (`$…$` or `$$…$$`, as reports' PDFs carry it),
+ * the index of the word that closes it; else -1. A lone `$5` price is not LaTeX: it needs a closing
+ * `$` within the next 400 words and LaTeX inside.
+ */
+function latexRunEnd(words: Word[], start: number): number {
+  const first = clean(words[start].text)
+  if (!/^\$/.test(first)) return -1
+  const opener = /^\$\$/.test(first) ? '$$' : '$'
+  for (let j = start; j < words.length && j - start < 400; j++) {
+    const t = clean(words[j].text).replace(/[.,;:)]+$/, '')
+    const body = j === start ? t.slice(opener.length) : t
+    if (body.endsWith(opener) && (j > start || body.length > opener.length)) {
+      const run = words.slice(start, j + 1).map((w) => clean(w.text)).join(' ')
+      const inner = run.slice(opener.length, run.lastIndexOf(opener))
+      // Also plain maths with no commands, such as "a + b": an operator and no word of prose.
+      const plainMaths = /[=+\-*/<>|]/.test(inner) && !/(^|[^\\A-Za-z])[A-Za-z]{3,}/.test(inner)
+      return isLatexSource(inner) || plainMaths || /^\$\$?[A-Za-z]\$/.test(run) ? j : -1
+    }
+  }
+  return -1
+}
+
+/**
+ * Words of a report's LaTeX put back together. Each part of an equation is its own word in the PDF;
+ * one that was written right against the part before it starts with a broken bar (see texPieces),
+ * which is dropped, and gets no space.
+ */
+export function joinLatex(words: Word[]): string {
+  return words.reduce((out, w, i) => out + (i > 0 && !w.text.startsWith('\u00a6') ? ' ' : '') + clean(w.text).replace(/^\u00a6/, ''), '')
+}
+
+export interface LatexRun {
+  /** Positions in the page's words of the run's first and last word. */
+  start: number
+  end: number
+  /** Written on a line of its own (`$$…$$`). */
+  display: boolean
+}
+
+const runsOf = new WeakMap<Word[], LatexRun[]>()
+
+/** Every stretch of LaTeX written out as text on a page (a report's equations), in reading order. */
+export function latexRuns(words: Word[]): LatexRun[] {
+  const known = runsOf.get(words)
+  if (known) return known
+  const runs: LatexRun[] = []
+  for (let i = 0; i < words.length; i++) {
+    if (!words[i].text.includes('$')) continue
+    const end = latexRunEnd(words, i)
+    if (end < 0) continue
+    runs.push({ start: i, end, display: /^\$\$/.test(clean(words[i].text)) })
+    i = end
+  }
+  runsOf.set(words, runs)
+  return runs
+}
+
+/** The LaTeX run a word belongs to, if any. */
+export function latexRunAt(words: Word[], position: number): LatexRun | undefined {
+  return latexRuns(words).find((r) => position >= r.start && position <= r.end)
+}
+
+/** How far braces, \left…\right and \begin…\end are left open (end) and closed without an opening (low). */
+function texDepth(tex: string): { low: number; end: number } {
+  let depth = 0
+  let low = 0
+  for (const m of tex.matchAll(/\\(left|right|begin|end)(?![A-Za-z])|\\.|[{}]/g)) {
+    const t = m[0]
+    if (t === '{' || t === '\\left' || t === '\\begin') depth++
+    else if (t === '}' || t === '\\right' || t === '\\end') depth--
+    low = Math.min(low, depth)
+  }
+  return { low, end: depth }
+}
+
+/**
+ * The LaTeX of the words from..to of a run, as maths that stands by itself: without the `$` signs
+ * and the `\tag{…}`, and widened to whole braces, so marking half of a fraction gives the fraction.
+ * `whole` says the result is the entire equation. The equation's number, from its `\tag{…}`, comes with it.
+ */
+export function latexPart(words: Word[], run: LatexRun, from: number, to: number): { tex: string; whole: boolean; tag?: string } {
+  // A part can end in "\ " (a space written out), which loses its space as a word: the lone backslash goes too.
+  const strip = (s: string): string => s.replace(/^\$+|\$+$/g, '').replace(/\\tag\*?\{[^{}]*\}/g, '').replace(/\s+/g, ' ').trim()
+    .replace(/(^|[^\\])\\$/, '$1')
+  const text = (a: number, b: number): string => strip(joinLatex(words.slice(a, b + 1)))
+  const all = joinLatex(words.slice(run.start, run.end + 1))
+  const tag = /\\tag\*?\{([^{}]+)\}/.exec(all)?.[1].trim()
+  let a = Math.max(run.start, Math.min(from, to))
+  let b = Math.min(run.end, Math.max(from, to))
+  for (;;) {
+    const d = texDepth(text(a, b))
+    // A closing brace with no opening: its opening is to the left. One left open: its end is to the right.
+    if (d.low < 0 && a > run.start) a--
+    else if (d.end > 0 && b < run.end) b++
+    // A script or an argument cut from what it belongs to goes back to it.
+    else if (/^[_^}]/.test(text(a, b)) && a > run.start) a--
+    else if (/[_^]$/.test(text(a, b)) && b < run.end) b++
+    else break
+  }
+  const tex = text(a, b)
+  const whole = tex === strip(all)
+  return { tex, whole, ...(tag ? { tag } : {}) }
+}
 
 /**
  * Quoted text with its maths written as $LaTeX$, so "[xᵢ] of the motion" reads as
@@ -270,6 +386,13 @@ export function readableText(words: Word[]): string {
   const kinds = words.map(kind)
   const out: string[] = []
   for (let i = 0; i < words.length;) {
+    // LaTeX already in the text (a report's equation) is kept as it is, from its opening $ to its closing $.
+    const close = latexRunEnd(words, i)
+    if (close >= 0) {
+      out.push(joinLatex(words.slice(i, close + 1)))
+      i = close + 1
+      continue
+    }
     if (kinds[i] === 'prose') {
       out.push(clean(words[i].text))
       i++

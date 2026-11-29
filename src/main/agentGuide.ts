@@ -14,7 +14,7 @@ export const AGENT_GUIDE = `${GUIDE_MARKER}
 # Working with this Paper Library
 
 This folder is the library of the Obelus app. The reader reads papers with a pen; you can read
-their notes and write side notes that the app shows next to the paper.
+their notes, answer them on the page, and write side notes that the app shows next to the paper.
 
 ## Where things are
 
@@ -28,7 +28,9 @@ Each paper is a folder: \`papers/<id>--<title>/\`.
 | \`people/<author-id>/annotations.json\` | Marks (\`targets\`) and handwritten margin notes (\`marginNotes\`) with their text |
 | \`people/<author-id>/ink.json\` | Raw pen strokes. Rarely needed, and never edit it. |
 | \`people/<author-id>/regions/*.png\` | Pictures of figures, tables and equations the reader marked |
+| \`people/<author-id>/answers/*.md\` | Your answers and comments, each attached to one handwritten note or mark and shown on the page beside it |
 | \`people/<author-id>/notes/*.md\` | Side notes, shown in the app's right pane |
+| \`backups/<date> …/\` | Only after a report was rebuilt from its HTML: the PDF and the notes as they were before. Old page numbers and positions; never read notes from here, and never edit or delete it |
 
 Do not edit \`annotations.json\` or \`ink.json\`: the app owns them.
 
@@ -46,6 +48,43 @@ the one whose name starts with \`google-\`; otherwise each computer has its own.
 ### When a note has no target
 
 If \`targetIds\` is empty, the note says nothing about what it refers to. **Do not guess from position or page. Ask the reader what it refers to.**
+
+## Answering on the page
+
+To answer a question the reader wrote in the margin, or to comment on something they marked, write one
+Markdown file per answer in \`people/<author-id>/answers/\` (make the folder if it is not there). The
+reader then sees a ✦ on that note or mark and opens your answer right there, without a restart.
+
+**This is the default.** Every answer or remark about one of the reader's handwritten notes or marks
+goes on the page, so the reader sees it while scrolling the paper, even when you also write a side
+note. When the full answer is long, put a short version on the page (a few sentences that answer the
+question) and end it with a link to the full answer, \`[Longer answer in the side note “<its title>”](side:<side note id>#<note or mark id>)\`,
+such as \`[Longer answer in the side note “Answers”](side:n-answers-1#m_mwcd6elsyc6grn82)\`. Tapping
+it opens that side note in the pane, at the heading or item that links to the same note or mark, so
+start that part of the side note with such a link (see "Links in side notes"). A note you only agree
+with gets "Agreed." and at most one sentence.
+
+\`\`\`markdown
+---
+about: note:m_mwcd6elsyc6grn82
+kind: answer
+generated_by: claude
+created: 2026-11-29T10:15:00Z
+---
+
+Because the controller only sees the latent state $z_t$, so it can be trained inside the model:
+
+$$
+a_t = W_c [z_t, h_t] + b_c
+$$
+\`\`\`
+
+- \`about\` (required) is \`about: note:<marginNotes[].id>\` or \`about: mark:<targets[].id>\`, the id copied exactly from \`annotations.json\`. One file is about one note or one mark.
+- \`kind\` is \`answer\` (to a question) or \`comment\` (a remark nobody asked for). \`generated_by\` is your name, and \`created\` the time now, in ISO form.
+- The text is Markdown with \`$…$\` and \`$$…$$\` maths, and the same links as side notes (below). Keep it short: a few sentences that answer the question. Longer write-ups belong in a side note.
+- Name the file as you like, ending in \`.md\`, such as \`m_mwcd6elsyc6grn82.md\`. To change an answer, rewrite its file. A second file about the same note is shown as a second answer.
+- Never write answers into \`annotations.json\`. Answer only what you can attach: for a note with no target that you cannot understand, ask the reader (see above) rather than guess.
+- If the reader later deletes the note, your file stays and the app lists it as an answer with no note. The reader deletes answers in the app; do not delete files they have not asked you to.
 
 ## Writing a side note
 
@@ -75,6 +114,7 @@ the reader's handwritten notes, link to it**. The same goes for marks and pages.
 | \`[text](mark:<targets[].id>)\` | Scrolls to that underline, circle or region and flashes it | \`[the circled sentence](mark:t_mwcd5k2a1b2c3d4e)\` |
 | \`[text](page:<n>)\` | Scrolls to page n, **counted from 1** as the app shows it | \`[p. 9](page:9)\` |
 | \`[text](<text:N:words>)\` | Scrolls to those words on page N (counted from 1) and flashes them; if they are not there, the page top | \`[Eq. 3](<text:4:Training objective>)\` |
+| \`[text](side:<id>#<note or mark id>)\` | Opens the side note with that \`id\` (its frontmatter \`id\`, or its file name without \`.md\`) in the pane, at the part that links to that note or mark; without \`#…\`, at its top | \`[Longer answer](side:n-answers-1#m_mwcd6elsyc6grn82)\` |
 | \`[text](https://…)\` | Opens a menu: preview the paper, add it to a reading map as a suggestion, or open the link | \`[MuZero (Schrittwieser et al., 2019)](https://arxiv.org/abs/1911.08265)\` |
 
 - For a paper, link straight to its PDF or its arXiv page (\`https://arxiv.org/abs/…\`), so the app can open it, and put the year in the link text, such as "(Hafner et al., 2023)": the app uses the year to place the paper before or after this one on a reading map.
@@ -82,7 +122,7 @@ the reader's handwritten notes, link to it**. The same goes for marks and pages.
 - To point at an equation, a figure, a table or a sentence, use a \`text:\` link rather than \`page:\`: copy a few distinctive words (4–8) exactly from the paper's text on that page, such as the sentence just before an equation or the start of a caption (\`<text:5:Figure 2: Latent dynamics>\`). Case, spacing, punctuation and hyphenation at line ends do not matter, but the words must be the PDF's own, not a paraphrase or LaTeX. Keep the angle brackets: without them a link with spaces is not a link. Leave out \`(\`, \`)\`, \`<\` and \`>\` from the words.
 - Copy ids exactly from \`annotations.json\`; never invent one. A link to an id that does not exist shows as broken.
 - \`page\` in \`annotations.json\` counts from 0, so the page to show the reader is \`page + 1\`.
-- For a list of the reader's questions with answers, start each item with a link to the question:
+- Answer every question on the page (see "Answering on the page"), also those a side note goes through at length. In a longer write-up that goes through several of the reader's questions, start each item with a link to the question:
 
 \`\`\`markdown
 ### [p. 9: “Why do they train the controller in the dream?”](note:m_mwcd6elsyc6grn82)

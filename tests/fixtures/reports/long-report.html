@@ -1,0 +1,35 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>A long report to rebuild</title>
+<script>
+window.MathJax = {
+  tex: { inlineMath: [['\\(', '\\)']], displayMath: [['\\[', '\\]']], tags: 'ams' },
+  svg: { fontCache: 'global' },
+  options: { enableMenu: false }
+};
+</script>
+<!-- The same MathJax build reports load from a CDN, kept local so the test needs no network.
+     The rebuild test writes a copy of this file with the full path, since a report is copied into its paper's folder. -->
+<script defer src="../../../node_modules/mathjax/es5/tex-svg.js"></script>
+<style>
+  body { font-family: Georgia, serif; font-size: 16px; line-height: 1.5; max-width: 900px; margin: 24px auto; }
+  figure { margin: 16px 0; }
+  .picture { height: 220px; background: #dde; border: 1px solid #99a; }
+</style>
+</head><body>
+<h1>A long report to rebuild</h1>
+<div id="body"></div>
+<script>
+// Forty-two paragraphs over several pages, each with words found nowhere else, with numbered
+// equations and two figures between them.
+(() => {
+  const out = []
+  for (let i = 1; i <= 42; i++) {
+    const maths = i % 5 === 0 ? ` Here the state \\(x_{${i}}\\) moves by a step of \\(\\Delta_{${i}} = 1/8\\) each time.` : ''
+    out.push(`<p>Paragraph ${i} begins with marker${i}a and explains part ${i} of the method in plain words. It goes on with marker${i}b so that the paragraph fills a few lines of the page, and it ends with marker${i}c after one more sentence about nothing in particular.${maths}</p>`)
+    if (i % 7 === 3) out.push(`\\[ y_{${i}} = a_{${i}}\\,x + \\frac{b_{${i}}}{1 - t} \\tag{${i}} \\]`)
+    if (i === 12 || i === 30) out.push(`<figure><div class="picture"></div><figcaption>Figure ${i}. A caption under picture ${i}.</figcaption></figure>`)
+  }
+  document.getElementById('body').innerHTML = out.join('\n')
+})()
+</script>
+</body></html>

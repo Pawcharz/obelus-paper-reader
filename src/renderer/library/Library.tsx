@@ -6,6 +6,15 @@ import { askConfirm } from '../confirm'
 import { TagInput } from './TagInput'
 import { DetailsDialog, DetailsForm, detailsFor, patchFrom } from './DetailsDialog'
 import { SortKey, sortPapers } from '../../shared/librarySort'
+import type { RebuildInfo } from '../../shared/api'
+import { RebuildOutcome, rebuildReport } from './rebuildReport'
+import { RebuildDialog } from './RebuildDialog'
+
+/** A date and time as people write them, such as "29 Nov 2026, 14:05". */
+function when(iso: string): string {
+  const d = new Date(iso)
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+}
 
 const SORT_KEY = 'paper-reader.library-sort'
 
@@ -27,6 +36,8 @@ interface Props {
   /** Shows a progress message until the returned function is called. */
   onBusy: (label: string) => () => void
   onDeleted: (id: string) => void
+  /** Closes the paper's tab, saving what is unsaved, before its PDF is replaced. */
+  onReplacing: (id: string) => void
 }
 
 /** A short name for where a paper came from, with the arXiv version when it is known. */
@@ -41,8 +52,11 @@ function sourceLabel(url: string, doi: string): string {
   }
 }
 
-export function Library({ onOpen, notify, onBusy, onDeleted }: Props) {
+export function Library({ onOpen, notify, onBusy, onDeleted, onReplacing }: Props) {
   const [menuFor, setMenuFor] = useState('')
+  /** For the open row menu: whether its paper has an earlier version to go back to. */
+  const [menuInfo, setMenuInfo] = useState<{ id: string; info: RebuildInfo } | null>(null)
+  const [rebuilt, setRebuilt] = useState<RebuildOutcome | null>(null)
   const [papers, setPapers] = useState<PaperEntry[]>([])
   const [query, setQuery] = useState('')
   const [matches, setMatches] = useState<Set<string> | null>(null)
@@ -227,6 +241,89 @@ export function Library({ onOpen, notify, onBusy, onDeleted }: Props) {
     await reload()
   }
 
+  function toggleMenu(p: PaperEntry): void {
+    const open = menuFor !== p.meta.id
+    setMenuFor(open ? p.meta.id : '')
+    setMenuInfo(null)
+    if (open && p.meta.original) {
+      void window.api.rebuildInfo(p.meta.id).then((info) => setMenuInfo({ id: p.meta.id, info })).catch(() => undefined)
+    }
+  }
+
+  /** The paper's tab is closed first, so its unsaved notes are written and the old PDF is not left on screen. */
+  async function closeTabOf(id: string): Promise<void> {
+    onReplacing(id)
+    await new Promise((r) => setTimeout(r, 400))
+  }
+
+  /**
+   * A report's PDF is made again from its kept HTML (sharper maths, equations as LaTeX) and
+   * everything written on the old PDF is moved to the same words in the new one. The old PDF and
+   * notes are kept in the paper's folder.
+   */
+  async function rebuild(p: PaperEntry): Promise<void> {
+    setMenuFor('')
+    const info = await window.api.rebuildInfo(p.meta.id)
+    if (!info.hasOriginal) {
+      notify(info.reason ?? 'This paper cannot be rebuilt.')
+      return
+    }
+    const others = info.people.filter((x) => x !== info.me).length
+    const ok = await askConfirm({
+      title: `Rebuild "${paperLabel(p.meta)}" from its HTML report?`,
+      body: 'The report is turned into a PDF again, so its maths is drawn sharp and can be marked as LaTeX. ' +
+        'Your marks, notes and ink are moved to the same words in the new PDF, and you get a list of anything that could not be placed. ' +
+        (others ? `The notes of ${others === 1 ? 'one other person' : `${others} other people`} on this paper are moved the same way. ` : '') +
+        "The PDF and notes as they are now are kept in the paper's folder, and \"Restore the previous version\" puts them back.",
+      action: 'Rebuild'
+    })
+    if (!ok) return
+    setBusy(true)
+    let done = onBusy('Rebuilding the report')
+    try {
+      await closeTabOf(p.meta.id)
+      const r = await rebuildReport(p.meta.id, (label) => {
+        done()
+        done = onBusy(label)
+      })
+      if (r.ok) setRebuilt(r.outcome)
+      else notify(r.reason)
+      await reload()
+    } catch (e) {
+      notify(`The report could not be rebuilt. ${(e as Error).message}`)
+    } finally {
+      done()
+      setBusy(false)
+    }
+  }
+
+  /** Puts back the PDF and notes as they were before the last rebuild (or before the last restore). */
+  async function restorePrevious(p: PaperEntry): Promise<void> {
+    setMenuFor('')
+    const info = await window.api.rebuildInfo(p.meta.id)
+    if (!info.previous) {
+      notify('There is no earlier version of this paper to go back to.')
+      return
+    }
+    const ok = await askConfirm({
+      title: `Restore the previous version of "${paperLabel(p.meta)}"?`,
+      body: `The PDF and the marks, notes and ink are put back as they were on ${when(info.previous.made)}, ${info.previous.kind === 'rebuild' ? 'before the report was rebuilt' : 'before the last restore'}. ` +
+        'The paper as it is now is kept too, so this can be taken back the same way.',
+      action: 'Restore'
+    })
+    if (!ok) return
+    const done = onBusy('Putting the previous version back')
+    try {
+      await closeTabOf(p.meta.id)
+      const r = await window.api.restorePrevious(p.meta.id)
+      notify(r.ok ? `Restored: ${paperLabel(p.meta)} as it was on ${when(r.made)}` : r.reason)
+      if (r.ok) setRebuilt(null)
+      await reload()
+    } finally {
+      done()
+    }
+  }
+
   // "/" or Ctrl+F jumps to the search box; Enter opens the first paper listed.
   const searchRef = useRef<HTMLInputElement>(null)
   const addIdRef = useRef<HTMLInputElement>(null)
@@ -374,10 +471,20 @@ export function Library({ onOpen, notify, onBusy, onDeleted }: Props) {
                   </td>
                   <td className="added-cell" data-testid="added-cell">{p.meta.added.slice(0, 10)}</td>
                   <td onClick={(e) => e.stopPropagation()} style={{ position: 'relative' }}>
-                    <button className="row-menu-btn" title="More" data-testid="row-menu" onClick={() => setMenuFor(menuFor === p.meta.id ? '' : p.meta.id)}>⋯</button>
+                    <button className="row-menu-btn" title="More" data-testid="row-menu" onClick={() => toggleMenu(p)}>⋯</button>
                     {menuFor === p.meta.id && (
                       <div className="pop-menu">
                         <button data-testid="edit-details" onClick={() => editDetails(p)}>Edit details…</button>
+                        {p.meta.original && p.meta.has_pdf && (
+                          <button data-testid="rebuild-report" disabled={busy}
+                            title="Turns the kept HTML report into a PDF again and moves your marks, notes and ink to the same words in it. The old PDF and notes are kept."
+                            onClick={() => void rebuild(p)}>Rebuild from the HTML report…</button>
+                        )}
+                        {menuInfo?.id === p.meta.id && menuInfo.info.previous && (
+                          <button data-testid="restore-previous" disabled={busy}
+                            title={`Puts back the PDF and notes as they were on ${when(menuInfo.info.previous.made)}`}
+                            onClick={() => void restorePrevious(p)}>Restore the previous version…</button>
+                        )}
                         <button className="danger" data-testid="delete-paper" onClick={() => void deletePaper(p)}>Delete paper…</button>
                       </div>
                     )}
@@ -389,6 +496,12 @@ export function Library({ onOpen, notify, onBusy, onDeleted }: Props) {
         )}
       </div>
       {titlePrompt && <DetailsDialog initial={titlePrompt} onSave={(f) => void confirmTitle(f)} onCancel={() => setTitlePrompt(null)} />}
+      {rebuilt && (
+        <RebuildDialog outcome={rebuilt}
+          onOpen={() => { const e = rebuilt.entry; setRebuilt(null); onOpen(e) }}
+          onRestore={() => void restorePrevious(rebuilt.entry)}
+          onClose={() => setRebuilt(null)} />
+      )}
     </div>
   )
 }

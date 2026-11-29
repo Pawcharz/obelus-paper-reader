@@ -4,9 +4,10 @@ import { estimateNoteHeight, fitWithNotes, placeNote, tidyMargin, typedFontSize,
 import { wordsIn } from '../../shared/words'
 import { findArxivId, findDoi, newId } from '../../shared/ids'
 import {
-  boxToRect, canExtendTarget, classifyPenTouch, classifyStroke, deleteInk, moveInk, scaleInk, strokesInLasso, clusterBox, clusterStrokes, extendTarget, fixTrailingMarks, noteToJoin, splitLines,
+  boxToRect, canExtendTarget, classifyPenTouch, classifyStroke, deleteInk, joinMovedNote, moveInk, scaleInk, strokesInLasso, clusterBox, clusterStrokes, extendTarget, fixTrailingMarks, notesToJoin, splitLines,
   isTap, isEquationCircle, readableQuote, looksLikeDrawing, makeEquationTarget, makeTextTarget, pointInRect, recentStrokesNear, strokeNear, targetAt, targetLabel, toRecognitionLines
 } from '../../shared/inkLogic'
+import { applyWordFixes, bareWord, doubtfulWords } from '../../shared/wordCheck'
 import { boundsOf, fitZoom, focusBox } from '../../shared/focus'
 import { destBox } from '../../shared/linkTarget'
 import { findQuote, linkPage, matchStarts, shownText } from '../../shared/textFind'
@@ -19,6 +20,9 @@ import { MathText, shortenMath } from '../MathText'
 import { logEvent, pointerVia } from '../usageLog'
 import { INK_COLOR, INK_WIDTH, LivePoint, PageController, PageView, Tool } from './PageView'
 import { RightPane } from './RightPane'
+import { AnswerList, useAnswers } from './Answers'
+import type { LinkProps } from './noteLinks'
+import { AnswerAbout, markBadgePoint, matchAnswers, noteBadgePoint } from '../../shared/answers'
 import { PanelToggle, ResizeHandle, useSidebar } from '../Sidebar'
 import { DetailsDialog, DetailsForm, detailsFor, patchFrom } from '../library/DetailsDialog'
 import { PencilIcon } from '../icons'
@@ -26,6 +30,7 @@ import { flingStep, releaseVelocity, startFling, STOP_SPEED, TouchSample } from 
 import { mathImage } from './mathImage'
 import { ModelOffer } from '../ModelPanel'
 import { rememberedPosition, rememberPosition } from './positionMemory'
+import { mathReadingKind, spelledOut } from '../../shared/bothReaders'
 import { forceKind, judgeWords, piecesText, planPieces } from '../../shared/mixedNote'
 import {
   addPaperSuggestions, chosenSymbols, combineReadings, LINE_BREAK, MATH_ENGINE, MATH_GLYPH_PX_CHECK, MATH_RECOGNIZER,
@@ -157,6 +162,8 @@ interface Props {
 type FindStop =
   | { kind: 'text'; page: number; rects: Rect[] }
   | { kind: 'margin'; page: number; noteId: string; y: number }
+  /** An answer or comment an agent attached to a note or mark; going there opens it. */
+  | { kind: 'answer'; page: number; y: number; about: AnswerAbout }
   /** The `occurrence`-th match (from 0) in a side note. */
   | { kind: 'side'; path: string; occurrence: number }
 
@@ -259,6 +266,19 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
   const [editingNoteId, setEditingNoteId] = useState('')
   /** A mark that was tapped. Its menu shows only while it is still the active mark. */
   const [targetMenuId, setTargetMenuId] = useState('')
+  // ---- Answers and comments an agent attached to notes and marks (shared/answers.ts) ----
+  const { answers, reload: reloadAnswers } = useAnswers(entry)
+  const matched = useMemo(() => matchAnswers(answers, layer?.annotations ?? null), [answers, layer?.annotations])
+  const matchedRef = useRef(matched)
+  matchedRef.current = matched
+  /** The note or mark whose answers are open in a card on the page. */
+  const [openAnswer, setOpenAnswerState] = useState<AnswerAbout | null>(null)
+  const openAnswerRef = useRef<AnswerAbout | null>(null)
+  const setOpenAnswer = useCallback((a: AnswerAbout | null) => { openAnswerRef.current = a; setOpenAnswerState(a) }, [])
+  // Selecting a note or a mark shows its menu in the same place, with the answers in it.
+  useEffect(() => {
+    if (selectedNoteId || activeTargetId) setOpenAnswer(null)
+  }, [selectedNoteId, activeTargetId, setOpenAnswer])
   const targetMenuRef = useRef('')
   targetMenuRef.current = targetMenuId && targetMenuId === activeTargetId ? targetMenuId : ''
   const [range, setRange] = useState<[number, number]>([0, 1])
@@ -678,7 +698,7 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
 
   const readMathInk = useCallback(async (
     strokes: Stroke[], noteId: string, stale: () => boolean, onQuick: (latex: string) => void
-  ): Promise<{ segments: MathSegment[]; lines: number; quickMs: number } | null> => {
+  ): Promise<{ segments: MathSegment[]; lines: number; quickMs: number; first: string; check: string } | null> => {
     const started = Date.now()
     const lines = splitMathLines(strokes.map((s) => s.points)).map((idx) => idx.map((i) => strokes[i]))
     const read = async (line: Stroke[], glyph?: number): Promise<string | null> => {
@@ -702,9 +722,11 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
     onQuick(segmentsToLatex(withBreaks(first.map((l) => tokens(l).map((tex) => ({ tex }))))))
     const quickMs = Date.now() - started
     const parts: MathSegment[][] = []
+    const checks: string[] = []
     for (let k = 0; k < lines.length; k++) {
       const latex = await read(lines[k], MATH_GLYPH_PX_CHECK)
       if (stale()) return null
+      checks.push(latex ?? first[k])
       parts.push(combineReadings(first[k], latex ?? first[k]))
     }
     const doc = docRef.current
@@ -714,7 +736,8 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
       .filter((n) => n.id !== noteId)
       .map((n) => n.text)
       .filter((t) => t.includes('$'))
-    return { segments: addPaperSuggestions(withBreaks(parts), symbols, chosenSymbols(mine)), lines: lines.length, quickMs }
+    // Both whole readings, for the caller to judge whether this was maths at all (shared/bothReaders.ts).
+    return { segments: addPaperSuggestions(withBreaks(parts), symbols, chosenSymbols(mine)), lines: lines.length, quickMs, first: first.join(' '), check: checks.join(' ') }
   }, [layerRef, offerModel])
 
   /**
@@ -770,6 +793,8 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
       if (pieces[k].kind !== 'math') continue
       const spanStrokes = pieces[k].strokeIds.map((id) => byId.get(id)).filter((s): s is Stroke => !!s)
       const res = await readMathInk(spanStrokes, noteId, stale, (latex) => {
+        // A first reading that spells out letters is probably a word: it is not shown until the check is in.
+        if (spelledOut(latex)) return
         pieces = pieces.map((p, i) => (i === k ? { ...p, text: latex } : p))
         setPieces(pieces)
       })
@@ -778,14 +803,61 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
         if (!stale()) keepInkText()
         return
       }
+      // The maths reader's own verdict (issue #11): when it spelled out words, or its two readings have
+      // little in common, the span was not maths. It goes back to the words Windows read. An unclear
+      // one is asked about (it may be a formula the model reads badly); spelled-out words are not.
+      // Your own "this is maths" always stands.
+      const verdict = mathReadingKind(res.first, res.check)
+      const ids = new Set(pieces[k].strokeIds)
+      const yours = (note.forcedKinds ?? []).some((f) => f.kind === 'math' && f.strokeIds.some((id) => ids.has(id)))
+      if (verdict !== 'maths' && !yours) {
+        logEvent('note.span-not-maths', { note: noteId, why: verdict, words: plan[k].text, first: res.first, check: res.check })
+        pieces = pieces.map((p, i) => (i === k ? { kind: 'text' as const, text: plan[k].text.replace(/\s+/g, ' '), strokeIds: p.strokeIds, ...(verdict === 'unclear' ? { unsure: true } : {}) } : p))
+        setPieces(pieces)
+        continue
+      }
       pieces = pieces.map((p, i) => (i === k ? { ...p, text: segmentsToLatex(res.segments), math: res.segments, pending: false } : p))
       setPieces(pieces)
     }
+    // Nothing was maths after all, and nothing is left to ask: a plain note, as Windows read it.
+    if (!stale() && !pieces.some((p) => p.kind === 'math' || p.unsure)) keepInkText()
     logEvent('note.recognized-mixed', {
       note: noteId, words: judged.flat().length, mathWords: judged.flat().filter((j) => j.kind === 'math').length,
       spans: pieces.filter((p) => p.kind === 'math').length, tookMs: Date.now() - started
     })
   }, [layerRef, mutate, readMathInk, offerModel])
+
+  /**
+   * A second opinion on the words Windows could not read (see shared/wordCheck.ts): each is shown
+   * to the local handwriting model, and an answer that is a real word close to the reading takes
+   * its place. Nothing happens when the model is not there, the note was typed over or read again
+   * meanwhile, or the word has become part of a formula.
+   */
+  const checkDoubtfulWords = useCallback(async (noteId: string, seq: number, strokes: Stroke[], words: RecognizedWord[], candidates: string[][], vocabulary: string[]) => {
+    const stale = () => recognizeSeq.current.get(noteId) !== seq
+    const current = () => layerRef.current?.annotations.marginNotes.find((n) => n.id === noteId)
+    const before = current()
+    if (!before || before.corrected || stale()) return
+    // Only words still standing as words in the note: not those now inside a formula.
+    const inText = new Set(before.text.split(/\s+/).map(bareWord))
+    const paper = new Set(vocabulary)
+    const doubtful = doubtfulWords(words, candidates, (x) => paper.has(x)).filter((w) => inText.has(w.word))
+    if (doubtful.length === 0 || !(await window.api.wordCheckReady())) return
+    const started = Date.now()
+    const fixes = await window.api.checkWords(toRecognitionLines(strokes), doubtful, doubtful.map((w) => candidates[w.index] ?? []), vocabulary)
+    logEvent('note.words-checked', { note: noteId, asked: doubtful.map((w) => w.word), fixed: fixes.map((f) => `${f.from} -> ${f.to}`), tookMs: Date.now() - started })
+    if (fixes.length === 0 || stale()) return
+    mutate((d) => {
+      const n = d.annotations.marginNotes.find((x) => x.id === noteId)
+      if (!n || n.corrected || n.engine?.name === MATH_ENGINE) return
+      const fixed = applyWordFixes(n, fixes)
+      if (fixed.applied === 0) return
+      n.text = fixed.text
+      n.candidates = fixed.candidates
+      if (fixed.pieces) n.pieces = fixed.pieces
+      n.updatedAt = new Date().toISOString()
+    }, false)
+  }, [layerRef, mutate])
 
   const recognizeOne = useCallback(async (noteId: string) => {
     const current = layerRef.current
@@ -844,9 +916,14 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
     // Maths written among the words is found and read as maths.
     const now = layerRef.current?.annotations.marginNotes.find((n) => n.id === noteId)
     if (result.words?.length && now && now.kind !== 'drawing' && !now.corrected) {
-      await recognizeMixed(noteId, seq, strokes, result.words)
+      const mixed = recognizeMixed(noteId, seq, strokes, result.words)
+      // Words that are not real words get a second opinion from the handwriting model, once the
+      // maths is settled. Not waited for: it takes a second or two a word, and other notes come first.
+      const words = result.words
+      void mixed.then(() => checkDoubtfulWords(noteId, seq, strokes, words, marked.candidates, [...vocabulary])).catch(() => undefined)
+      await mixed
     }
-  }, [layerRef, mutate, recognizeMixed, offerModel])
+  }, [layerRef, mutate, recognizeMixed, checkDoubtfulWords, offerModel])
 
   /** One note at a time, with repeats merged, so recognition can never pile up behind the pen. */
   const recognizingId = useRef('')
@@ -895,11 +972,11 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
           const fresh = new Set(ids)
           const start = Math.min(...cluster.map((s) => Date.parse(s.createdAt) || now))
           // A note's own strokes are left out of what it last wrote, so new strokes don't make it look fresh.
-          const join = noteToJoin(cluster, d.annotations.marginNotes, (id) => (fresh.has(id) ? undefined : strokeById.get(id)), start)
-          const nearby = join ? [join] : []
+          const nearby = notesToJoin(cluster, d.annotations.marginNotes, (id) => (fresh.has(id) ? undefined : strokeById.get(id)), start)
           const stamp = new Date(now).toISOString()
           if (nearby.length) {
-            // New writing carries on one note; it never joins two notes into one.
+            // New writing carries on one note; it joins two only where it fills the gap between them:
+            // on one line, or as a line between a note above and a note below (see notesToJoin).
             const [kept, ...absorbed] = nearby
             const boxes = [...nearby.map((n) => n.box), boxToRect(box)]
             const x0 = Math.min(...boxes.map((b) => b[0]))
@@ -1169,11 +1246,12 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
       if (r) ctl.current.contextMenu(page, x, y, r.left + (x + margin) * zoomRef.current, r.top + y * zoomRef.current)
       return true
     }
-    if (activeRef.current || selectedRef.current) {
+    if (activeRef.current || selectedRef.current || openAnswerRef.current) {
       logEvent('tap', { hit: 'empty', ends: 'selection', page, via: pointerVia() })
       if (activeRef.current) recentActive.current = { id: activeRef.current, at: Date.now() }
       setActive('')
       setSelected('')
+      setOpenAnswer(null)
       return true
     }
     logEvent('tap', { hit: 'empty', page, via: pointerVia() })
@@ -1639,7 +1717,7 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
         hitsSomething: !!noteAt(page, tx, ty) ||
           !!targetAt(layerRef.current?.annotations.targets ?? [], page, tx, ty) ||
           !!pageData.current.get(page)?.links.some((l) => pointInRect(l.rect, tx, ty)),
-        dismissing: !!selectedRef.current || !!targetMenuRef.current,
+        dismissing: !!selectedRef.current || !!targetMenuRef.current || !!openAnswerRef.current,
         writingMs: CONTINUE_WRITING_MS
       })
       const tapped = touch !== 'stroke'
@@ -1783,6 +1861,8 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
     },
     moveNote: (page, noteId, dx, dy) => {
       // Ink and box move together, so the note keeps its text and links; one undo puts it back.
+      // Dropped next to another note, where writing would carry that note on, it becomes part of it.
+      let joined: { into: string; read: boolean } | undefined
       mutate((d) => {
         const n = d.annotations.marginNotes.find((x) => x.id === noteId)
         if (!n) return
@@ -1792,8 +1872,14 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
           ? { ...s, points: s.points.map(([x, y, pr, t]) => [Math.round((x + dx) * 100) / 100, Math.round((y + dy) * 100) / 100, pr, t] as InkPoint) }
           : s))
         n.updatedAt = new Date().toISOString()
+        joined = joinMovedNote(d, noteId, n.updatedAt)
       })
-      logEvent('note.move', { note: noteId, page, dx: Math.round(dx), dy: Math.round(dy), via: pointerVia() })
+      logEvent('note.move', { note: noteId, page, dx: Math.round(dx), dy: Math.round(dy), via: pointerVia(), ...(joined ? { joined: joined.into, read: joined.read } : {}) })
+      if (joined) {
+        if (selectedRef.current === noteId) setSelected(joined.into)
+        // Typed text was put together as it is; otherwise the note is read again as a whole.
+        if (joined.read) void recognizeNote(joined.into)
+      }
     },
     finishRegion: (page, rect: Rect) => { makeRegion(page, rect) },
     setTargetRect: (page, targetId, rect) => {
@@ -2062,6 +2148,8 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
   const [findInSide, setFindInSide] = useState(true)
   /** The side note match Find went to; `tick` makes going to the same one again count. */
   const [sideFocus, setSideFocus] = useState<{ path: string; occurrence: number; tick: number } | null>(null)
+  // A side: link in an answer was tapped: the side note to show, and the note or mark to scroll to in it.
+  const [sideOpen, setSideOpen] = useState<{ id: string; anchor: string; tick: number } | null>(null)
   /** Counts Ctrl+N presses; the notes pane makes a side note on each. */
   const [newNoteTick, setNewNoteTick] = useState(0)
   /** The page at the top of the view, shown in the page box; what is typed there until Enter. */
@@ -2115,6 +2203,16 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
       const margin: FindStop[] = []
       for (const n of layerRef.current?.annotations.marginNotes ?? []) {
         if (n.text.toLowerCase().includes(q)) margin.push({ kind: 'margin', page: n.page, noteId: n.id, y: n.box[1] })
+        // An answer on the note: one stop for the note, unless its own text already is one.
+        else if (matchedRef.current.byNote.get(n.id)?.some((a) => shownText('', a.body).toLowerCase().includes(q))) {
+          margin.push({ kind: 'answer', page: n.page, y: n.box[1], about: { kind: 'note', id: n.id } })
+        }
+      }
+      for (const t of layerRef.current?.annotations.targets ?? []) {
+        if (t.page === undefined || !t.rects?.length) continue
+        if (matchedRef.current.byMark.get(t.id)?.some((a) => shownText('', a.body).toLowerCase().includes(q))) {
+          margin.push({ kind: 'answer', page: t.page, y: t.rects[0][1], about: { kind: 'mark', id: t.id } })
+        }
       }
       // A side note: one stop for each match in it, in the order the note shows them.
       const side: FindStop[] = []
@@ -2137,7 +2235,7 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
       clearTimeout(timer)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [findQuery, findOpen, sizes.length, paperId])
+  }, [findQuery, findOpen, sizes.length, paperId, answers])
 
   /** The places Previous and Next go through: the printed text, your notes, or both, in page order. */
   const findStops = useMemo(() => {
@@ -2145,7 +2243,7 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
       ...(findInText ? findHits : []),
       ...(findInMargin ? marginHits : [])
     ]
-    const y = (h: FindStop) => (h.kind === 'text' ? h.rects[0]?.[1] ?? 0 : h.kind === 'margin' ? h.y : 0)
+    const y = (h: FindStop) => (h.kind === 'text' ? h.rects[0]?.[1] ?? 0 : h.kind === 'side' ? 0 : h.y)
     const page = (h: FindStop) => (h.kind === 'side' ? Infinity : h.page)
     stops.sort((a, b) => page(a) - page(b) || y(a) - y(b))
     return [...stops, ...(findInSide ? sideHits : [])]
@@ -2163,6 +2261,11 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
     } else if (stop.kind === 'margin') {
       scrollTo(stop.page, stop.y)
       setSelected(stop.noteId)
+    } else if (stop.kind === 'answer') {
+      setSelected('')
+      setActive('')
+      scrollTo(stop.page, stop.y)
+      setOpenAnswer(stop.about)
     } else {
       setPaneOpen(true)
       setSideFocus((f) => ({ path: stop.path, occurrence: stop.occurrence, tick: (f?.tick ?? 0) + 1 }))
@@ -2264,6 +2367,28 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
     : undefined
   const connectNote = selectedNote ?? allNotes?.find((n) => n.id === hoverNoteId) ?? null
 
+  /** The answers open on the page, and the box of the note or mark they hang under. */
+  const openList = openAnswer ? (openAnswer.kind === 'note' ? matched.byNote : matched.byMark).get(openAnswer.id) : undefined
+  const openPlace = (() => {
+    if (!openAnswer || !openList?.length) return null
+    if (openAnswer.kind === 'note') {
+      const n = allNotes?.find((x) => x.id === openAnswer.id)
+      return n ? { page: n.page, box: n.box } : null
+    }
+    const t = allTargets?.find((x) => x.id === openAnswer.id)
+    return t && t.page !== undefined && t.rects?.length ? { page: t.page, box: boundsOf(t.rects) } : null
+  })()
+  const hasAnswers = matched.byNote.size > 0 || matched.byMark.size > 0
+  /** The badge of an answered note or mark was tapped: its answers open under it, or close again. */
+  const toggleAnswer = (about: AnswerAbout) => {
+    const open = openAnswerRef.current
+    const same = open?.kind === about.kind && open.id === about.id
+    logEvent('answer.toggle', { about: about.kind, open: !same, via: pointerVia() })
+    setActive('')
+    setSelected('')
+    setOpenAnswer(same ? null : about)
+  }
+
   const updateNote = (id: string, patch: Partial<MarginNote>) => mutate((d) => {
     const n = d.annotations.marginNotes.find((x) => x.id === id)
     if (n) Object.assign(n, patch, { updatedAt: new Date().toISOString() })
@@ -2354,6 +2479,32 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
     showBox(page, boundsOf(rects))
     flashBoxes(new Map([[page, rects]]))
   }
+
+  const onWebLink = (text: string, url: string, x: number, y: number) => {
+    logEvent('sidenote.link', { to: 'web', via: pointerVia() })
+    // The arXiv id or DOI in the address finds the paper; otherwise the title in the text does.
+    const ref = findArxivId(url) || findDoi(url) ? `${text} ${url}` : text || url
+    const page = linkPage(text, url)
+    const items: Menu['items'] = [{ label: page ? `Open at p. ${page}` : 'Preview this reference', testId: 'menu-preview', run: () => void lookUpReference(ref, page ? page - 1 : undefined) }]
+    if (!readOnly) items.push({ label: 'Add to map as a suggestion', testId: 'menu-add-to-map', run: () => addReferenceToMap(ref) })
+    items.push({ label: 'Go to link', testId: 'menu-go-to-link', run: () => void window.api.openExternal(url) })
+    setMenu({ x, y, items })
+  }
+  /** What an answer needs to be shown: where its links go, and what happens once it is deleted. */
+  const answerLinks: LinkProps = {
+    annotations: layer?.annotations ?? null,
+    onJumpNote: showNote,
+    onJumpTarget: showMark,
+    onJumpPage: (page) => { logEvent('sidenote.link', { to: 'page', page }); scrollTo(page, 0) },
+    onJumpText: (page, quote) => void showQuote(page, quote),
+    onWebLink,
+    onSideNote: (id, anchor) => {
+      logEvent('sidenote.link', { to: 'side' })
+      setPaneOpen(true)
+      setSideOpen((s) => ({ id, anchor, tick: (s?.tick ?? 0) + 1 }))
+    }
+  }
+  const answerProps ={ links: answerLinks, mathLayout, onDeleted: () => void reloadAnswers() }
 
   const linkWhole = (noteId: string, kind: 'page' | 'paper', page: number) => {
     const stamp = new Date().toISOString()
@@ -2465,7 +2616,7 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
       else findStep(e.shiftKey ? -1 : 1)
       return
     }
-    if (e.key === 'Escape') { setActive(''); setSelected(''); setLinking(''); setMenu(null); setInkSel(null); closeFind(); setPendingSel(null); setPendingRect(null); setChosen(null); setShowKeys(false); setMoreMenu(false) }
+    if (e.key === 'Escape') { setActive(''); setSelected(''); setOpenAnswer(null); setLinking(''); setMenu(null); setInkSel(null); closeFind(); setPendingSel(null); setPendingRect(null); setChosen(null); setShowKeys(false); setMoreMenu(false) }
     if (mod(e) && (key === '=' || key === '+')) { done(); changeZoom(zoomRef.current * 1.15); return }
     if (mod(e) && (key === '-' || key === '_')) { done(); changeZoom(zoomRef.current / 1.15); return }
     if (mod(e) && key === '0') { done(); fitNext(); return }
@@ -2833,7 +2984,7 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
                 onChange={(e) => { setFindInText(e.target.checked); setFindIndex(-1) }} />
               In text ({findHits.length})
             </label>
-            <label className="find-check" title="Go through your handwritten margin notes">
+            <label className="find-check" title="Go through your margin notes and the answers attached to them and to your marks">
               <input type="checkbox" data-testid="find-in-margin" checked={findInMargin}
                 onChange={(e) => { setFindInMargin(e.target.checked); setFindIndex(-1) }} />
               Margin notes ({marginHits.length})
@@ -2873,10 +3024,11 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
             if (linkingRef.current) {
               logEvent('tap', { hit: 'outside', ends: 'linking', via: pointerVia() })
               setLinking('')
-            } else if (activeRef.current || selectedRef.current || inkSel) {
+            } else if (activeRef.current || selectedRef.current || inkSel || openAnswerRef.current) {
               logEvent('tap', { hit: 'outside', ends: 'selection', via: pointerVia() })
               setActive('')
               setSelected('')
+              setOpenAnswer(null)
               setInkSel(null)
             }
           }}
@@ -2970,7 +3122,29 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
                     onUnlink={(id) => setDraft({ ...draft, targetIds: draft.targetIds.filter((x) => x !== id) })}
                     onCommit={() => commitDraft()} />
                 )}
+                {hasAnswers && !draft && (notesByPage.get(i) ?? EMPTY_NOTES).map((n) => {
+                  const list = matched.byNote.get(n.id)
+                  // A selected note shows its answers in its menu, and has a resize handle on this corner.
+                  if (!list || n.id === selectedNoteId) return null
+                  const [bx, by] = noteBadgePoint(n)
+                  return <AnswerBadge key={n.id} about={{ kind: 'note', id: n.id }} count={list.length} longer={hasLongerAnswer(list)} open={openAnswer?.kind === 'note' && openAnswer.id === n.id}
+                    left={(bx + margin) * zoom + 2} top={by * zoom - 12} onToggle={toggleAnswer} />
+                })}
+                {hasAnswers && !draft && (targetsByPage.get(i) ?? EMPTY_TARGETS).map((t) => {
+                  const list = matched.byMark.get(t.id)
+                  const at = markBadgePoint(t)
+                  if (!list || !at || t.id === activeTargetId) return null
+                  return <AnswerBadge key={t.id} about={{ kind: 'mark', id: t.id }} count={list.length} longer={hasLongerAnswer(list)} open={openAnswer?.kind === 'mark' && openAnswer.id === t.id}
+                    left={(at[0] + margin) * zoom + 2} top={at[1] * zoom - 10} onToggle={toggleAnswer} />
+                })}
+                {openPlace && openPlace.page === i && openList && !draft && (
+                  <AnswerCard left={(openPlace.box[0] + margin) * zoom} top={(openPlace.box[1] + openPlace.box[3]) * zoom + 6}
+                    anchorHeight={openPlace.box[3] * zoom} onClose={() => setOpenAnswer(null)}>
+                    <AnswerList answers={openList} {...answerProps} />
+                  </AnswerCard>
+                )}
                 {menuTarget && menuTarget.page === i && (                  <TargetMenu
+                    answers={matched.byMark.has(menuTarget.id) ? <AnswerList answers={matched.byMark.get(menuTarget.id) ?? []} {...answerProps} /> : null}
                     target={menuTarget}
                     margin={margin}
                     zoom={zoom}
@@ -3015,6 +3189,7 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
                 )}
                 {selectedNote && selectedNote.page === i && !draft && (
                   <NoteMenu
+                    answers={matched.byNote.has(selectedNote.id) ? <AnswerList answers={matched.byNote.get(selectedNote.id) ?? []} {...answerProps} /> : null}
                     note={selectedNote}
                     margin={margin}
                     zoom={zoom}
@@ -3089,18 +3264,12 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
             onShowMark={showMark}
             onJumpPage={(page) => { logEvent('sidenote.link', { to: 'page', page }); scrollTo(page, 0) }}
             onJumpText={(page, quote) => void showQuote(page, quote)}
-            onWebLink={(text, url, x, y) => {
-              logEvent('sidenote.link', { to: 'web', via: pointerVia() })
-              // The arXiv id or DOI in the address finds the paper; otherwise the title in the text does.
-              const ref = findArxivId(url) || findDoi(url) ? `${text} ${url}` : text || url
-              const page = linkPage(text, url)
-              const items: Menu['items'] = [{ label: page ? `Open at p. ${page}` : 'Preview this reference', testId: 'menu-preview', run: () => void lookUpReference(ref, page ? page - 1 : undefined) }]
-              if (!readOnly) items.push({ label: 'Add to map as a suggestion', testId: 'menu-add-to-map', run: () => addReferenceToMap(ref) })
-              items.push({ label: 'Go to link', testId: 'menu-go-to-link', run: () => void window.api.openExternal(url) })
-              setMenu({ x, y, items })
-            }}
+            onWebLink={onWebLink}
+            answers={matched}
+            onAnswerDeleted={() => void reloadAnswers()}
             findQuery={findOpen && findInSide ? findQuery : ''}
             findFocus={findOpen && findInSide ? sideFocus : null}
+            openSide={sideOpen}
             newNoteTick={newNoteTick}
             mathLayout={mathLayout}
           />
@@ -3142,6 +3311,8 @@ function groupBy<T>(items: T[], key: (t: T) => number): Map<number, T[]> {
 }
 
 interface NoteMenuProps {
+  /** What an agent answered on this note, shown at the end of the menu. */
+  answers?: React.ReactNode
   onEditTyped: () => void
   onConvert: () => void
   onBackToInk: () => void
@@ -3216,7 +3387,9 @@ function isReferenceLink(label: string): boolean {
 }
 
 /** The menu of a tapped mark: an underline, circle, selection or region. */
-function TargetMenu({ target, margin, zoom, isReference, onDelete, onPreview, onAddToMap, links, onLinkPreview, onLinkToMap, onLinkGo }: {
+function TargetMenu({ target, margin, zoom, isReference, onDelete, onPreview, onAddToMap, links, onLinkPreview, onLinkToMap, onLinkGo, answers }: {
+  /** What an agent commented on this mark, shown at the end of the menu. */
+  answers?: React.ReactNode
   target: Target
   /** A citation or a reference entry, which can be looked up or added to a map. */
   isReference: boolean
@@ -3265,6 +3438,40 @@ function TargetMenu({ target, margin, zoom, isReference, onDelete, onPreview, on
           )}
         </div>
       ))}
+      {answers && <div className="menu-section menu-answers" data-testid="menu-answers">{answers}</div>}
+    </div>
+  )
+}
+
+/** The mark on an answered note or mark: a tap opens what the agent wrote, right under it. */
+/** An answer that links to a longer version of itself in a side note (a side: link). */
+function hasLongerAnswer(list: readonly { body: string }[]): boolean {
+  return list.some((a) => /\]\(<?side:/i.test(a.body))
+}
+
+/** The mark on an answered note or mark: a tap opens what the agent wrote, right under it. ✦+ when there is a longer answer in a side note. */
+function AnswerBadge({ about, count, longer, open, left, top, onToggle }: {
+  about: AnswerAbout; count: number; longer: boolean; open: boolean; left: number; top: number; onToggle: (about: AnswerAbout) => void
+}) {
+  const what = count > 1 ? `${count} answers: tap to read them` : 'Answered: tap to read it'
+  return (
+    <button className={`answer-badge${open ? ' on' : ''}${longer ? ' longer' : ''}`} data-testid="answer-badge" data-about={`${about.kind}:${about.id}`}
+      data-longer={longer ? 'true' : undefined}
+      title={longer ? `${what}, with a longer answer in a side note` : what} style={{ left, top }}
+      onPointerDown={(e) => e.stopPropagation()} onClick={() => onToggle(about)}>
+      ✦{count > 1 ? count : ''}{longer ? <span className="answer-more">+</span> : null}
+    </button>
+  )
+}
+
+/** The answers of one note or mark, open under it and kept inside the view. */
+function AnswerCard({ left, top, anchorHeight, onClose, children }: { left: number; top: number; anchorHeight: number; onClose: () => void; children: React.ReactNode }) {
+  const kept = useKeptInView(anchorHeight)
+  return (
+    <div ref={kept.ref} className="note-menu answer-card" data-testid="answer-card" style={{ left, top, ...kept.style }}
+      onPointerDown={(e) => e.stopPropagation()}>
+      <button className="answer-close" data-testid="answer-close" title="Close" onClick={onClose}>×</button>
+      {children}
     </div>
   )
 }
@@ -3434,6 +3641,7 @@ function NoteMenu(p: NoteMenuProps) {
           )}
         </div>
       )}
+      {p.answers && <div className="menu-section menu-answers" data-testid="menu-answers">{p.answers}</div>}
     </div>
   )
 }

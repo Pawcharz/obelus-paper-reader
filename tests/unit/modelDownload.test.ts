@@ -110,7 +110,7 @@ describe('model catalog', () => {
   })
 
   it('offers the maths reader on Windows and the handwriting reader on Linux', () => {
-    expect(packsFor('win32').map((p) => p.id)).toEqual(['math'])
+    expect(packsFor('win32').map((p) => p.id)).toEqual(['math', 'text'])
     expect(packsFor('linux').map((p) => p.id)).toEqual(['text'])
     expect(packsFor('darwin')).toEqual([])
   })
@@ -147,7 +147,11 @@ describe('ModelStore', () => {
 
   it('is unsupported where there is no llama.cpp build or the pack is for another system', async () => {
     expect((await new ModelStore(tmp(), { platform: 'win32', arch: 'arm64' }).status('math')).state).toBe('unsupported')
-    expect((await new ModelStore(tmp(), { platform: 'win32', arch: 'x64' }).status('text')).state).toBe('unsupported')
+    expect((await new ModelStore(tmp(), { platform: 'darwin', arch: 'x64' }).status('text')).state).toBe('unsupported')
+    // On Windows the handwriting model is offered too, as a second opinion, and says so.
+    const onWindows = await new ModelStore(tmp(), { platform: 'win32', arch: 'x64' }).status('text')
+    expect(onWindows.state).toBe('missing')
+    expect(onWindows.purpose).toContain('Windows could not read')
   })
 
   it('removes a downloaded pack, and llama.cpp with it when nothing else needs it', async () => {

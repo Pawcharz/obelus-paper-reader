@@ -1,0 +1,18 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>MathJax SVG report</title>
+<script>
+window.MathJax = {
+  tex: { inlineMath: [['\\(', '\\)']], displayMath: [['\\[', '\\]']], tags: 'ams' },
+  svg: { fontCache: 'global' },
+  options: { enableMenu: false }
+};
+</script>
+<!-- The same MathJax build reports load from a CDN, kept local so the test needs no network. -->
+<script defer src="../../../node_modules/mathjax/es5/tex-svg.js"></script>
+</head><body>
+<h1>MathJax SVG report</h1>
+<p>The state \(x_t\) moves by a step of \(\Delta = 1/8\) each time.</p>
+\[ x_{t+\Delta} = x_t + \Delta\,\frac{\hat{x} - x_t}{1 - t} \tag{6} \]
+<p>The loss is \(\mathcal{L}_{FK}\), with weight \(w = \min(1000,\ 1/\sigma)\).</p>
+<p>Plain text after the maths.</p>
+</body></html>

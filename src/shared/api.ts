@@ -1,3 +1,4 @@
+import type { Answer } from './answers'
 import {
   Account,
   AppSettings,
@@ -10,6 +11,7 @@ import {
   ReadingMap,
   RecognitionResult,
   ModelPackId,
+  DoubtfulWord,
   ModelStatus,
   SideNote,
   UsageEvent,
@@ -54,7 +56,48 @@ export type SignInOutcome =
   | { ok: true; settings: AppSettings; merged: number }
   | { ok: false; reason: string }
 
+/** What the Library needs to offer "Rebuild from the HTML report" and "Restore the previous version" for a paper. */
+export interface RebuildInfo {
+  /** The paper was made from an HTML report, and that report is still in its folder. */
+  hasOriginal: boolean
+  /** Why it cannot be rebuilt, when it cannot. */
+  reason?: string
+  /** Everyone with marks or notes on this paper, as folder names under people/. */
+  people: string[]
+  /** Whose notes are shown on this computer. */
+  me: string
+  /** The newest kept version, which "Restore the previous version" puts back. */
+  previous: { name: string; made: string; kind: 'rebuild' | 'restore' } | null
+}
+
+/** A report converted again, with everything needed to carry the notes over to the new PDF. */
+export type RebuildStart =
+  | {
+      ok: true
+      token: string
+      oldPdf: Uint8Array
+      newPdf: Uint8Array
+      layers: { person: string; layer: Layer }[]
+      /** Side notes as their whole files, by path relative to the paper's folder. */
+      notes: { relative: string; text: string }[]
+    }
+  | { ok: false; reason: string }
+
+/** The notes as carried over, to be written together with the new PDF. */
+export interface RebuildResult {
+  layers: { person: string; layer: Layer }[]
+  /** Only the side notes that changed. */
+  notes: { relative: string; text: string }[]
+  /** Region pictures taken again from the new PDF, by path relative to the paper's folder. */
+  pictures: { relative: string; png: Uint8Array }[]
+  /** What happened to each mark and note, kept beside the backup for later reading. */
+  report: unknown
+}
+
+export type RebuildCommit = { ok: true; backup: string; entry: PaperEntry } | { ok: false; reason: string }
+
 export type ChangeEvent =
+  /** A side note or an answer file of the paper in `folder` was added, changed or removed. */
   | { kind: 'notes'; folder: string }
   | { kind: 'papers' }
   | { kind: 'maps' }
@@ -92,6 +135,16 @@ export interface Api {
   addPaperFromFile(path: string, hints: PdfHints, title?: string, details?: ManualDetails, originalHtml?: string): Promise<AddOutcome>
   /** Turns an HTML report into a PDF in the cache, ready for addPaperFromFile. */
   convertHtml(path: string): Promise<{ ok: true; pdfPath: string; titleGuess: string } | { ok: false; reason: string }>
+  /** Whether a paper can be rebuilt from its HTML report, who wrote on it, and the version to go back to. */
+  rebuildInfo(id: string): Promise<RebuildInfo>
+  /** Turns the kept HTML report into a PDF again and hands back both PDFs and everything written on the old one. Changes nothing. */
+  rebuildStart(id: string): Promise<RebuildStart>
+  /** Keeps the paper as it is in a dated backup folder, then puts the new PDF and the moved notes in its place: all or nothing. */
+  rebuildCommit(token: string, result: RebuildResult): Promise<RebuildCommit>
+  /** Drops a rebuild that was started and not finished. */
+  rebuildCancel(token: string): Promise<void>
+  /** Puts the newest kept version back, keeping the paper as it is now as a version of its own. */
+  restorePrevious(id: string): Promise<{ ok: true; made: string } | { ok: false; reason: string }>
   /** Opens the HTML report a paper was made from, in the default browser. */
   openOriginal(id: string): Promise<void>
   addPaperById(text: string, stubOnly?: boolean): Promise<AddOutcome>
@@ -106,10 +159,22 @@ export interface Api {
   createSideNote(paperId: string, init: { title?: string }): Promise<SideNote>
   saveSideNote(note: SideNote): Promise<void>
   deleteSideNote(path: string): Promise<void>
+  /** Answers and comments an agent attached to this paper's margin notes and marks (shared/answers.ts). */
+  listAnswers(paperId: string): Promise<Answer[]>
+  /** Moves an answer's file to the Recycle Bin. */
+  deleteAnswer(path: string): Promise<void>
   deletePaper(id: string): Promise<void>
 
   listRecognizers(): Promise<string[]>
   recognize(lines: number[][][], hints?: { vocabulary: string[]; preferred: string }): Promise<RecognitionResult>
+  /** Whether words the text reader could not read get a second opinion: on in Settings and the handwriting model is there (Windows). */
+  wordCheckReady(): Promise<boolean>
+  /**
+   * Asks the local handwriting model about words that are not real words (see shared/wordCheck.ts).
+   * `lines` as given to `recognize`; `alternatives[i]` the other readings of words[i]. Returns the
+   * words to replace: none when it is off, the model is missing, or it has nothing better.
+   */
+  checkWords(lines: number[][][], words: DoubtfulWord[], alternatives: string[][], vocabulary: string[]): Promise<{ index: number; from: string; to: string; ms: number }[]>
   /** Reads a PNG (data: URL) of handwritten maths with the local maths model; LaTeX after cleanup. */
   recognizeMath(image: string): Promise<{ ok: boolean; latex: string; raw: string; ms: number; error?: string; missing?: boolean }>
   /** Whether maths inside notes is found and read: switched on in Settings and the maths model is there. */
