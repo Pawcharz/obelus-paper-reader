@@ -1,0 +1,51 @@
+/*
+ * The one palette of Obelus, loaded by the desktop app (src/renderer/styles.css) and the phone
+ * (src/mobile/styles.css), so both look the same. Change colours here, not in either app.
+ * Sizes are not here: the phone keeps its larger touch targets.
+ */
+:root {
+  /* Surfaces */
+  --bg: #f4f2ee;          /* behind everything: the library, sheets */
+  --panel: #ffffff;       /* rows, cards, fields, dialogs */
+  --panel-2: #efece6;     /* pressed rows, quiet chips, tags */
+  --line: #dcd8d0;
+  --page-bg: #d9d5cd;     /* behind the PDF pages and the maps */
+  --margin-bg: #eeebe5;   /* the margin paper around a page */
+
+  /* Text */
+  --text: #24211d;
+  --muted: #736d63;
+  --ink: #1f3a93;         /* typed notes and the pen's ink */
+
+  /* The dark bars: the desktop's rail and top bar, the phone's top bar */
+  --chrome: #2c2a26;
+  --chrome-hover: #3b3831;
+  --chrome-on: #48443c;
+  --chrome-text: #eeeeee;
+
+  /* Actions */
+  --accent: #2b6cb0;      /* buttons, chosen things, links */
+  --accent-soft: #eef5ff;
+  --warm: #d9480f;        /* questions, attention, the mark being looked at */
+  --warm-soft: #fff4e6;
+  --danger: #c92a2a;
+  --danger-soft: #fff5f5;
+  --answer: #7048e8;      /* agents' answers */
+
+  /* Reading status, as on the maps and the library's dots */
+  --status-unread: #ced4da;
+  --status-reading: #fcc419;
+  --status-reading-soft: #fff9db;
+  --status-read: #51cf66;
+  --status-read-soft: #ebfbee;
+  --status-skimmed: #74c0fc;
+  --status-skimmed-soft: #e7f5ff;
+
+  /* Marks on the page */
+  --mark-line: #2b6cb0;
+  --mark: rgba(116, 192, 252, 0.4);
+  --mark-other: rgba(160, 160, 160, 0.28);
+  --mark-active-line: #d9480f;
+  --mark-active: rgba(255, 169, 77, 0.4);
+  --selection: rgba(116, 192, 252, 0.5);
+}

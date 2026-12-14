@@ -20,8 +20,12 @@ function copyPdfAssets() {
   }
 }
 
-export default defineConfig({
+/** `--mode dev-tools` makes a development build (src/shared/build.ts). */
+export default defineConfig(({ mode }) => {
+  const define = { __OBELUS_DEV__: JSON.stringify(mode === 'dev-tools') }
+  return {
   main: {
+    define,
     build: {
       externalizeDeps: true,
       rollupOptions: { input: { index: resolve(__dirname, 'src/main/index.ts') } }
@@ -37,10 +41,12 @@ export default defineConfig({
     }
   },
   renderer: {
+    define,
     root: resolve(__dirname, 'src/renderer'),
     plugins: [copyPdfAssets(), react()],
     build: {
       rollupOptions: { input: { index: resolve(__dirname, 'src/renderer/index.html') } }
     }
+  }
   }
 })

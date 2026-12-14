@@ -74,6 +74,8 @@ export function AccountSection() {
   const ownerLabel = (o: LayerOwner): string => {
     if (o.authorId === status.computerAuthorId) return 'This computer, signed out'
     if (isAccountAuthorId(o.authorId)) return `Another Google account (${o.authorId.slice(7, 13)}…)`
+    // The Android app's own notes (docs/android.md), kept apart until moved into the account.
+    if (o.authorId.startsWith('phone-')) return `Another phone (${o.authorId.slice(6, 12)})`
     return `Another computer (${o.authorId.slice(0, 8)})`
   }
 

@@ -257,6 +257,35 @@ export function equationNumber(box: Box, allWords: Word[]): string | undefined {
 }
 
 /**
+ * The circled symbols with the small ones attached to them: a subscript or superscript right after a
+ * circled symbol, on its line. A loop drawn close round an equation often cuts through the subscripts
+ * that hang below the line (the t in s_t), and a word is circled only when its middle is inside, so
+ * they were left out of the mark while it looked the same.
+ */
+export function withAttachedScripts(circled: Word[], allWords: Word[]): Word[] {
+  const chosen = new Set(circled)
+  if (circled.length === 0) return circled
+  // The size of the equation's own symbols; scripts are smaller than that.
+  const main = Math.max(...circled.map((w) => w.rect[3]))
+  for (let grew = true; grew;) {
+    grew = false
+    for (const w of allWords) {
+      if (chosen.has(w) || !w.text.trim() || w.rect[3] >= 0.9 * main) continue
+      const attached = [...chosen].some((c) => {
+        const gap = w.rect[0] - (c.rect[0] + c.rect[2])
+        const lowest = Math.min(w.rect[1] + w.rect[3], c.rect[1] + c.rect[3])
+        const highest = Math.max(w.rect[1], c.rect[1])
+        const shared = (lowest - highest) / w.rect[3]
+        // Right after a chosen symbol (a script's own next symbol, as in t−1, too), at its height.
+        return gap >= -0.5 && gap <= 0.3 * main && shared >= 0.4
+      })
+      if (attached) { chosen.add(w); grew = true }
+    }
+  }
+  return allWords.filter((w) => chosen.has(w))
+}
+
+/**
  * A circle around maths becomes one equation region instead of a mark per glyph: a single box,
  * a quote kept for searching, the equation number when there is one, and later a picture.
  */
@@ -268,11 +297,12 @@ export function makeEquationTarget(
   strokeIds: string[],
   createdAt: string
 ): Target {
-  const box = inflate(unionBoxes(match.rects.map(rectToBox)), 2, 2)
-  const indexes = match.words.map((w) => w.index)
+  // Only what was circled, so part of an equation quotes that part, not the glyphs between; with
+  // the subscripts and superscripts of what was circled, which a tight loop cuts through.
+  const circled = withAttachedScripts(match.words, allWords).sort((a, b) => a.index - b.index)
+  const box = inflate(unionBoxes([...match.rects, ...circled.map((w) => w.rect)].map(rectToBox)), 2, 2)
+  const indexes = circled.map((w) => w.index)
   const around = buildQuote(allWords, Math.min(...indexes), Math.max(...indexes))
-  // Only what was circled, so part of an equation quotes that part, not the glyphs between.
-  const circled = [...match.words].sort((a, b) => a.index - b.index)
   const exact = circled.map((w) => w.text).join(' ')
   // A report's equation is LaTeX in the text: the circled part of it, cut to well-formed maths. Its
   // number is the \tag{…} of the whole equation, its printed "(6)" being a drawing.
@@ -470,6 +500,20 @@ export function lineHeight(strokes: Stroke[]): number {
   return Math.max(heights[Math.floor(heights.length / 2)] ?? 0, medianHeight(strokes) * 1.6, 8)
 }
 
+/**
+ * Handwriting that belongs to no note or mark. Normally there is none: writing joins a note within a
+ * second. It is left over by a crash or a quick exit, or by an undo that puts strokes back without
+ * the note they were part of (4 Dec: a redrawn bracket stayed outside its note and would not move
+ * with it). Such strokes are grouped again, as if just written.
+ */
+export function unclaimedHandwriting(annotations: { marginNotes: MarginNote[]; targets: Target[] }, strokes: Stroke[]): Stroke[] {
+  const claimed = new Set([
+    ...annotations.marginNotes.flatMap((n) => n.strokeIds),
+    ...annotations.targets.flatMap((t) => t.strokeIds ?? [])
+  ])
+  return strokes.filter((s) => s.handwriting && !claimed.has(s.id))
+}
+
 /** How soon after a note's last stroke new writing beside it still counts as carrying on with it. */
 export const CARRY_ON_MS = 6000
 
@@ -541,6 +585,11 @@ export function notesToJoin(
     // Ink never joins a typed note.
     if (n.page !== cluster[0].page || (n.corrected && !withCorrected) || n.kind === 'drawing' || n.input === 'typed') continue
     const b = rectToBox(n.box)
+    // Far beyond any gap allowed below (all at most a few line heights, and a line is never taller
+    // than 1.6 times the note): skipped before measuring its lines, the costly part, which on a page
+    // of many notes held the screen 100-400 ms per pen stroke or drag (4 Dec log, "layer.change").
+    const farthest = 6 * Math.max(n.box[3], 8) + 40
+    if (c.x0 - b.x1 > farthest || b.x0 - c.x1 > farthest || c.y0 - b.y1 > farthest || b.y0 - c.y1 > farthest) continue
     const own = n.strokeIds.map(strokeOf).filter((s): s is Stroke => !!s)
     const L = own.length ? lineHeight(own) : Math.max(n.box[3], 8)
     const last = Math.max(0, ...own.map((s) => Date.parse(s.createdAt) || 0))
@@ -629,6 +678,22 @@ function inkMiddle(s: Stroke): number {
  */
 export function splitLines(strokes: Stroke[]): Stroke[][] {
   if (strokes.length === 0) return []
+  // Finding the slant is costly, and every pen stroke and drag asks it of each note nearby. Strokes
+  // are never changed in place (a moved stroke is a new object), so the same strokes give the same
+  // lines: kept by the first stroke and checked one by one.
+  const cached = splitCache.get(strokes[0])?.find((e) => e.strokes.length === strokes.length && e.strokes.every((s, i) => s === strokes[i]))
+  if (cached) return cached.lines.map((l) => [...l])
+  const lines = splitLinesUncached(strokes)
+  const list = splitCache.get(strokes[0]) ?? []
+  list.push({ strokes: [...strokes], lines })
+  if (list.length > 4) list.shift()
+  splitCache.set(strokes[0], list)
+  return lines.map((l) => [...l])
+}
+
+const splitCache = new WeakMap<Stroke, { strokes: Stroke[]; lines: Stroke[][] }[]>()
+
+function splitLinesUncached(strokes: Stroke[]): Stroke[][] {
   // Lines that climb or sink across the page overlap in height from one end to the other, and no
   // level cut parts them. They are levelled first: the slant is found, and every stroke is shifted
   // up or down by what the slant gives at its place, for the cutting only.
@@ -949,6 +1014,20 @@ export function isTap(points: InkPoint[], maxExtent = 3, maxMs = 350): boolean {
 }
 
 /**
+ * Whether a touch lands where the writing has got to: on or just after the last few strokes, or just
+ * above them (the dot of an "i"). Punctuation added after a pause goes there; a touch back along the
+ * line or on another line of the note is a tap that opens it.
+ */
+export function atWritingFront(x: number, y: number, recent: Stroke[]): boolean {
+  if (recent.length === 0) return false
+  const last = [...recent].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)).slice(-3)
+  const b = clusterBox(last)
+  const h = Math.max(medianHeight(last), 3)
+  return x >= b.x0 - Math.max(4, 0.6 * h) && x <= b.x1 + Math.max(14, 3 * h) &&
+    y >= b.y0 - Math.max(6, 1.2 * h) && y <= b.y1 + Math.max(4, 0.6 * h)
+}
+
+/**
  * What a short pen touch is:
  * - 'stroke': ordinary ink.
  * - 'dot': punctuation that belongs to writing beside it, such as the dot of an "i" added later.
@@ -973,6 +1052,12 @@ export function classifyPenTouch(p: {
   dismissing: boolean
   /** While the pen wrote this recently, a touch on empty space nearby is part of the writing. */
   writingMs?: number
+  /**
+   * The touch lands on a note written into moments ago, and on no mark or link: that is the note
+   * being written, so the touch is a dot or a comma for it, not a tap that selects it (4 Dec log:
+   * dots 1.6-9 s after writing kept selecting the note, four times in a row).
+   */
+  onFreshNote?: boolean
 }): 'stroke' | 'dot' | 'tap' {
   const near = recentStrokesNear(p.points, p.page, p.writing, p.now, Infinity)
   const writingOn = p.writingMs !== undefined &&
@@ -980,6 +1065,7 @@ export function classifyPenTouch(p: {
   const tapped = isTap(p.points, p.tapExtent, p.tapMs) || (near.length === 0 && !writingOn && isTap(p.points, p.tapExtent * 2, 120))
   if (!tapped) return 'stroke'
   if (p.linking) return 'tap'
+  if (p.onFreshNote && !p.hitsSomething) return 'dot'
   if (near.length && recentStrokesNear(p.points, p.page, p.writing, p.now, p.punctuationMs).length) return 'dot'
   // A dot or a slip of the pen between words must not end the link to the mark being written about.
   if (writingOn && !p.hitsSomething) return 'dot'
@@ -987,8 +1073,61 @@ export function classifyPenTouch(p: {
   return p.hitsSomething || p.dismissing ? 'tap' : 'dot'
 }
 
+/** Each stroke's bounding box, kept per points array (strokes are replaced, not changed, when edited). */
+const strokeBoxes = new WeakMap<InkPoint[], [number, number, number, number]>()
+
 export function strokeNear(stroke: Stroke, x: number, y: number, radius: number): boolean {
+  // The box first: the eraser asks this of every stroke on the page at every move (4 Dec log: up to
+  // half a second per erase on a page with long notes).
+  let b = strokeBoxes.get(stroke.points)
+  if (!b) {
+    b = [Infinity, Infinity, -Infinity, -Infinity]
+    for (const [px, py] of stroke.points) { if (px < b[0]) b[0] = px; if (py < b[1]) b[1] = py; if (px > b[2]) b[2] = px; if (py > b[3]) b[3] = py }
+    strokeBoxes.set(stroke.points, b)
+  }
+  if (x < b[0] - radius || x > b[2] + radius || y < b[1] - radius || y > b[3] + radius) return false
   return stroke.points.some(([px, py]) => Math.hypot(px - x, py - y) <= radius)
+}
+
+/** Distance from point p to the segment a–b. */
+function pointSegment(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+  const dx = bx - ax
+  const dy = by - ay
+  const len = dx * dx + dy * dy
+  const t = len === 0 ? 0 : Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len))
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+}
+
+/** Shortest distance between the segments a–b and c–d (0 when they cross). */
+function segmentSegment(ax: number, ay: number, bx: number, by: number, cx: number, cy: number, ex: number, ey: number): number {
+  const cross = (ox: number, oy: number, px: number, py: number, qx: number, qy: number) => (px - ox) * (qy - oy) - (py - oy) * (qx - ox)
+  const d1 = cross(ax, ay, bx, by, cx, cy)
+  const d2 = cross(ax, ay, bx, by, ex, ey)
+  const d3 = cross(cx, cy, ex, ey, ax, ay)
+  const d4 = cross(cx, cy, ex, ey, bx, by)
+  if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))) return 0
+  return Math.min(pointSegment(ax, ay, cx, cy, ex, ey), pointSegment(bx, by, cx, cy, ex, ey), pointSegment(cx, cy, ax, ay, bx, by), pointSegment(ex, ey, ax, ay, bx, by))
+}
+
+/**
+ * Whether the eraser, moving from (ax, ay) to (bx, by), came within `radius` of the stroke's line
+ * (not only of its sampled points). A quick sweep moves far between two pen events, so a thin
+ * eraser tested only where the pen was would jump over the lines it crossed.
+ */
+export function strokeNearPath(stroke: Stroke, ax: number, ay: number, bx: number, by: number, radius: number): boolean {
+  let b = strokeBoxes.get(stroke.points)
+  if (!b) {
+    b = [Infinity, Infinity, -Infinity, -Infinity]
+    for (const [px, py] of stroke.points) { if (px < b[0]) b[0] = px; if (py < b[1]) b[1] = py; if (px > b[2]) b[2] = px; if (py > b[3]) b[3] = py }
+    strokeBoxes.set(stroke.points, b)
+  }
+  if (Math.max(ax, bx) < b[0] - radius || Math.min(ax, bx) > b[2] + radius || Math.max(ay, by) < b[1] - radius || Math.min(ay, by) > b[3] + radius) return false
+  const pts = stroke.points
+  if (pts.length === 1) return pointSegment(pts[0][0], pts[0][1], ax, ay, bx, by) <= radius
+  for (let i = 1; i < pts.length; i++) {
+    if (segmentSegment(ax, ay, bx, by, pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1]) <= radius) return true
+  }
+  return false
 }
 
 export function pointInRect(r: Rect, x: number, y: number, pad = 0): boolean {
@@ -1122,12 +1261,12 @@ function reshapeInk(
     // The text that came with the moved ink, when it is known: typed text, or a whole note's reading.
     const all1 = from.length === 1 && from[0].strokeIds.every((id) => cluster.some((s) => s.id === id)) && cluster.length === from[0].strokeIds.length
     const carried = clusters.length === 1 && from.length === 1 ? typed.get(from[0].id)?.moved : undefined
-    const known = carried || (all1 && !from[0].math && !from[0].pieces ? from[0].text : '')
+    const known = carried || (all1 && !from[0].math ? from[0].text : '')
     // Next to notes with typed text, or carrying typed text itself, nothing is read again: the texts
     // are put together as the ink now lies. That needs every text; without them, typed notes are left alone.
     const around = findNearbyNotes(cluster, d.annotations.marginNotes, true)
     const keepText = (!!carried || around.some((n) => n.corrected)) && !!known && around.length > 0 &&
-      around.every((n) => n.text.trim() && !n.math && !n.pieces)
+      around.every((n) => n.text.trim() && !n.math)
     const nearby = keepText ? around : around.filter((n) => !n.corrected)
     if (nearby.length) {
       const [kept, ...absorbed] = nearby
@@ -1144,7 +1283,7 @@ function reshapeInk(
       d.annotations.marginNotes = d.annotations.marginNotes.filter((n) => !gone.has(n.id))
       for (const id of gone) toRead.delete(id)
       if (keepText) {
-        Object.assign(kept, { text, candidates: [], alternatives: undefined })
+        Object.assign(kept, { text, candidates: [], alternatives: undefined, pieces: undefined })
         toRead.delete(kept.id)
       } else toRead.add(kept.id)
     } else {
@@ -1250,7 +1389,9 @@ export function joinMovedNote(d: InkDoc, noteId: string, now: string): { into: s
   const strokesOf = (n: MarginNote): Stroke[] => n.strokeIds.map((id) => byId.get(id)).filter((s): s is Stroke => !!s)
   const strokes = strokesOf(moved)
   if (strokes.length === 0) return undefined
-  const plain = (n: MarginNote): boolean => !!n.text.trim() && !n.math && !n.pieces
+  // A note read as words and formulas has them in its text ("$…$"), so it joins as text too (4 Dec:
+  // a typed-over note and a note with a formula, dropped side by side, stayed two notes).
+  const plain = (n: MarginNote): boolean => !!n.text.trim() && !n.math
   const find = (withTyped: boolean): MarginNote[] => {
     const others = d.annotations.marginNotes.filter((n) => n !== moved && n.page === moved.page && (withTyped || !n.corrected))
     // Either way round: the moved note carries on the other, or the other carries on the moved note.
@@ -1281,7 +1422,7 @@ export function joinMovedNote(d: InkDoc, noteId: string, now: string): { into: s
   kept.targetIds = [...new Set([...join.flatMap((n) => n.targetIds), ...moved.targetIds])]
   kept.corrected = keepText
   kept.updatedAt = now
-  if (keepText) Object.assign(kept, { text, candidates: [], alternatives: undefined })
+  if (keepText) Object.assign(kept, { text, candidates: [], alternatives: undefined, pieces: undefined })
   d.annotations.marginNotes = d.annotations.marginNotes.filter((n) => !gone.has(n.id))
   return { into: kept.id, read: !keepText }
 }

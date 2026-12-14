@@ -3,7 +3,11 @@ import { InkPoint, MarginNote, Rect, Stroke, Target, isTyped } from '../../share
 import { MathText } from '../MathText'
 import { TYPED_LINE } from '../../shared/typedNotes'
 import { PdfDoc, PageSize } from './pdf'
-import { adjustRegion, joinLines, outlineBlocks, outlinePath } from '../../shared/markShape'
+import { adjustRegion, joinLines, linkEnds, outlineBlocks, outlinePath } from '../../shared/markShape'
+import { noteInteraction } from '../interaction'
+import { perfActivity, perfSection } from '../perf'
+import { LatencyMeter } from './latency'
+import { strokeRuns } from '../../shared/strokeRuns'
 
 export type Tool = 'pen' | 'region' | 'eraser' | 'select'
 
@@ -12,6 +16,10 @@ export const INK_WIDTH = 1.1
 
 const MAX_PDF_PIXELS = 16_000_000
 const MAX_INK_PIXELS = 8_000_000
+/** How far the eraser reaches from the pen tip, in screen pixels at any zoom; the circle shown around the pen. */
+export const ERASER_PIXELS = 7
+/** Longer than this, a short pen press inside selected ink is a small move, not a tap. */
+const INK_TAP_MS = 400
 
 /** A client position and pen pressure, for drawing the stroke in progress. */
 export type LivePoint = [number, number, number]
@@ -34,6 +42,8 @@ export interface PageController {
   tap(page: number, x: number, y: number): void
   eraseStart(): void
   eraseAt(page: number, x: number, y: number): void
+  /** The eraser lifted: notes it changed are read again, once. */
+  eraseEnd(): void
   finishRegion(page: number, rect: Rect): void
   /** The selected note was dragged by this much, in page units. */
   moveNote(page: number, noteId: string, dx: number, dy: number): void
@@ -80,6 +90,12 @@ interface Props {
   renderZoom: number
   margin: number
   visible: boolean
+  /**
+   * On screen, not only prepared just off it. Pages off screen draw again at a new zoom a moment
+   * later, so the redraw after a zoom spends its first frames on what is seen (4 Dec log: the redraw
+   * after zooming dropped a quarter of its frames).
+   */
+  onScreen?: boolean
   showText: boolean
   /** Draws a line from every note on the page to each of its targets. */
   showLinks: boolean
@@ -127,11 +143,13 @@ function drawStroke(ctx: CanvasRenderingContext2D, s: Pick<Stroke, 'points' | 'c
     ctx.fill()
     return
   }
-  for (let i = 1; i < pts.length; i++) {
-    ctx.lineWidth = s.width * (0.65 + 0.7 * (pts[i][2] || 0.5))
+  // One path per run of segments of about the same width, not one per segment: a page of writing
+  // was tens of thousands of stroke() calls, redrawn on every move of a drag or an eraser.
+  for (const run of strokeRuns(pts, s.width)) {
+    ctx.lineWidth = run.width
     ctx.beginPath()
-    ctx.moveTo(pts[i - 1][0], pts[i - 1][1])
-    ctx.lineTo(pts[i][0], pts[i][1])
+    ctx.moveTo(pts[run.from][0], pts[run.from][1])
+    for (let i = run.from + 1; i <= run.to; i++) ctx.lineTo(pts[i][0], pts[i][1])
     ctx.stroke()
   }
 }
@@ -176,16 +194,15 @@ function targetShape(t: Target, active: boolean, flash: boolean): ReactNode {
 }
 
 function connector(note: MarginNote, target: Target): ReactNode {
-  const r = target.rects?.[0]
-  if (!r) return null
-  const [nx, ny, nw, nh] = note.box
-  const fromRight = nx + nw < r[0]
-  const x1 = fromRight ? nx + nw : nx
-  const y1 = ny + nh / 2
-  const x2 = fromRight ? r[0] : nx > r[0] + r[2] ? r[0] + r[2] : r[0]
-  const y2 = r[1] + r[3] / 2
+  const rects = target.style === 'region' || target.style === 'equation' ? target.rects : joinLines(target.rects ?? [])
+  const ends = linkEnds(note.box, rects ?? [])
+  if (!ends) return null
+  const [x1, y1, x2, y2] = ends
   return <line key={`${note.id}-${target.id}`} data-link={`${note.id}-${target.id}`} x1={x1} y1={y1} x2={x2} y2={y2} stroke="#d9480f" strokeWidth={0.8} strokeDasharray="3 3" opacity={0.75} />
 }
+
+/** How long a page prepared off screen waits before drawing again at a new zoom. */
+const OFF_SCREEN_REDRAW_MS = 350
 
 function backingScale(renderZoom: number, width: number, height: number, maxPixels: number): number {
   const dpr = window.devicePixelRatio || 1
@@ -226,17 +243,16 @@ function strokeBox(s: Stroke): [number, number, number, number] {
 
 export const PageView = memo(function PageView(p: Props) {
   const { index, doc, size, zoom, renderZoom, margin, visible, ctl } = p
+  const onScreen = p.onScreen ?? visible
   /** A note or selected ink being dragged, drawn where it would land until the pen lifts. */
   // A move by dx, dy, or a resize by the factor f about the point ax, ay.
   const [drag, setDrag] = useState<{ ids: ReadonlySet<string>; noteId?: string; dx: number; dy: number; scale?: { ax: number; ay: number; f: number } } | null>(null)
-  const strokes = useMemo(() => {
-    if (!drag || (drag.dx === 0 && drag.dy === 0 && !drag.scale)) return p.strokes
-    const sc = drag.scale
-    const at = (x: number, y: number): [number, number] => (sc ? [sc.ax + (x - sc.ax) * sc.f, sc.ay + (y - sc.ay) * sc.f] : [x + drag.dx, y + drag.dy])
-    return p.strokes.map((s) => (drag.ids.has(s.id)
-      ? { ...s, width: sc ? s.width * sc.f : s.width, points: s.points.map(([x, y, pr, t]) => [...at(x, y), pr, t] as InkPoint) }
-      : s))
-  }, [p.strokes, drag])
+  // While ink is dragged it is lifted off the page canvas onto a small canvas of its own, drawn once
+  // and then only shifted or scaled by CSS; the page is drawn again only when the drag starts and ends,
+  // never on each move. drag.ids is kept the same Set for the whole drag so these stay put.
+  const liftedIds = drag && (drag.dx !== 0 || drag.dy !== 0 || drag.scale) ? drag.ids : null
+  const strokes = useMemo(() => (liftedIds ? p.strokes.filter((s) => !liftedIds.has(s.id)) : p.strokes), [p.strokes, liftedIds])
+  const lifted = useMemo(() => (liftedIds ? p.strokes.filter((s) => liftedIds.has(s.id)) : []), [p.strokes, liftedIds])
   const notes = useMemo(() => {
     if (!drag?.noteId) return p.notes
     const sc = drag.scale
@@ -250,16 +266,30 @@ export const PageView = memo(function PageView(p: Props) {
   /** The loop being drawn with Select ink. */
   const [lasso, setLasso] = useState<[number, number][] | null>(null)
   /** The box around the selected ink, where it is shown now. */
-  const selBox = useMemo(() => {
+  const selRest = useMemo(() => {
     if (!p.inkSelection?.size) return null
-    const pts = strokes.filter((s) => p.inkSelection!.has(s.id)).flatMap((s) => s.points)
-    if (pts.length === 0) return null
-    const xs = pts.map((q) => q[0])
-    const ys = pts.map((q) => q[1])
-    const x0 = Math.min(...xs) - 4
-    const y0 = Math.min(...ys) - 4
-    return [x0, y0, Math.max(...xs) + 4 - x0, Math.max(...ys) + 4 - y0] as Rect
-  }, [p.inkSelection, strokes])
+    let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity]
+    for (const s of p.strokes) {
+      if (!p.inkSelection.has(s.id)) continue
+      for (const [x, y] of s.points) {
+        if (x < x0) x0 = x
+        if (x > x1) x1 = x
+        if (y < y0) y0 = y
+        if (y > y1) y1 = y
+      }
+    }
+    return x0 === Infinity ? null : ([x0, y0, x1, y1] as const)
+  }, [p.inkSelection, p.strokes])
+  const selBox = useMemo(() => {
+    if (!selRest) return null
+    let [x0, y0, x1, y1] = selRest
+    if (drag && drag.ids === p.inkSelection) {
+      const sc = drag.scale
+      if (sc) [x0, y0, x1, y1] = [sc.ax + (x0 - sc.ax) * sc.f, sc.ay + (y0 - sc.ay) * sc.f, sc.ax + (x1 - sc.ax) * sc.f, sc.ay + (y1 - sc.ay) * sc.f]
+      else [x0, y0, x1, y1] = [x0 + drag.dx, y0 + drag.dy, x1 + drag.dx, y1 + drag.dy]
+    }
+    return [x0 - 4, y0 - 4, x1 - x0 + 8, y1 - y0 + 8] as Rect
+  }, [selRest, drag, p.inkSelection])
   const pdfRef = useRef<HTMLCanvasElement>(null)
   const inkRef = useRef<HTMLCanvasElement>(null)
   const wrapRef = useRef<HTMLDivElement>(null)
@@ -290,14 +320,21 @@ export const PageView = memo(function PageView(p: Props) {
   const inkDetail = settled && backingScale(renderZoom, size.width + margin * 2, size.height, MAX_INK_PIXELS) < renderZoom * dprNow * 0.95
   const pdfDetail = settled && backingScale(renderZoom, size.width, size.height, MAX_PDF_PIXELS) < renderZoom * dprNow * 0.95
 
+  const pdfDrawn = useRef<{ doc: PdfDoc | null; key: string }>({ doc: null, key: '' })
   useEffect(() => {
-    if (!visible) return
+    // The canvas goes with the page leaving the prepared range, so its picture must be drawn anew.
+    if (!visible) { pdfDrawn.current = { doc: null, key: '' }; return }
+    const scale = backingScale(renderZoom, size.width, size.height, MAX_PDF_PIXELS)
+    const key = `${scale}|${size.width}x${size.height}`
+    // Coming on screen at the zoom it was already drawn at: nothing to draw.
+    if (pdfDrawn.current.doc === doc && pdfDrawn.current.key === key) return
     let cancelled = false
     let task: { cancel: () => void; promise: Promise<void> } | null = null
-    void (async () => {
+    let wait: ReturnType<typeof setTimeout> | null = null
+    const draw = async (): Promise<void> => {
       const page = await doc.getPage(index + 1)
       if (cancelled || !pdfRef.current) return
-      const vp = page.getViewport({ scale: backingScale(renderZoom, size.width, size.height, MAX_PDF_PIXELS) })
+      const vp = page.getViewport({ scale })
       // Drawn off screen and copied, so the old picture stays until the new one is ready.
       const off = document.createElement('canvas')
       off.width = Math.floor(vp.width)
@@ -314,12 +351,17 @@ export const PageView = memo(function PageView(p: Props) {
       canvas.height = off.height
       canvas.getContext('2d')?.drawImage(off, 0, 0)
       canvas.dataset.rendered = String(renderZoom)
-    })()
+      pdfDrawn.current = { doc, key }
+    }
+    // A page already drawn and only prepared off screen waits, so the pages seen are drawn first.
+    if (!onScreen && pdfDrawn.current.doc === doc) wait = setTimeout(() => void draw(), OFF_SCREEN_REDRAW_MS)
+    else void draw()
     return () => {
       cancelled = true
+      if (wait) clearTimeout(wait)
       task?.cancel()
     }
-  }, [doc, index, renderZoom, visible, size.width, size.height])
+  }, [doc, index, renderZoom, visible, onScreen, size.width, size.height])
 
   // Only strokes added since the last paint are drawn, so a long session costs no more than a short one.
   useLayoutEffect(() => {
@@ -341,9 +383,15 @@ export const PageView = memo(function PageView(p: Props) {
     let canAppend = prev.key === key && strokes.length >= n
     for (let i = 0; canAppend && i < n; i++) if (strokes[i] !== prev.list[i]) canAppend = false
     if (canAppend) {
+      const t = performance.now()
       ctx.setTransform(scale, 0, 0, scale, margin * scale, 0)
       for (let i = n; i < strokes.length; i++) drawStroke(ctx, strokes[i])
-    } else {
+      perfSection('ink.add', t)
+      drawn.current = { key, list: strokes }
+      return
+    }
+    const redraw = (): void => {
+      const t = performance.now()
       if (c.width !== w || c.height !== h) {
         c.width = w
         c.height = h
@@ -353,9 +401,16 @@ export const PageView = memo(function PageView(p: Props) {
       }
       ctx.setTransform(scale, 0, 0, scale, margin * scale, 0)
       for (const s of strokes) drawStroke(ctx, s)
+      perfSection('ink.redraw', t)
+      drawn.current = { key, list: strokes }
     }
-    drawn.current = { key, list: strokes }
-  }, [strokes, renderZoom, margin, visible, size.width, size.height])
+    // A new zoom on a page prepared off screen: the ink it has is stretched meanwhile, as during a pinch.
+    if (!onScreen && prev.key !== '' && prev.key !== key) {
+      const wait = setTimeout(redraw, OFF_SCREEN_REDRAW_MS)
+      return () => clearTimeout(wait)
+    }
+    redraw()
+  }, [strokes, renderZoom, margin, visible, onScreen, size.width, size.height])
 
   const strokesRef = useRef(strokes)
   strokesRef.current = strokes
@@ -385,10 +440,12 @@ export const PageView = memo(function PageView(p: Props) {
     const y0 = v.y / zoom
     const x1 = x0 + v.w / zoom
     const y1 = y0 + v.h / zoom
+    const t = performance.now()
     for (const s of strokesRef.current) {
       const b = strokeBox(s)
       if (b[2] >= x0 && b[0] <= x1 && b[3] >= y0 && b[1] <= y1) drawStroke(ctx, s)
     }
+    perfSection('ink.sharp', t)
   }
 
   // The ink on screen, sharp: redrawn on every scroll frame, with the coarse page ink hidden.
@@ -413,6 +470,71 @@ export const PageView = memo(function PageView(p: Props) {
     }
   }, [inkDetail, zoom, margin])
   useLayoutEffect(() => { if (inkDetail) drawInkDetailRef.current() }, [inkDetail, strokes])
+
+  // The lifted ink, drawn once per drag where it lay; each move only changes the CSS transform below.
+  const liftRef = useRef<HTMLCanvasElement>(null)
+  const liftBox = useRef<[number, number, number, number] | null>(null)
+  useLayoutEffect(() => {
+    const c = liftRef.current
+    if (!c) return
+    if (lifted.length === 0) {
+      c.style.display = 'none'
+      liftBox.current = null
+      return
+    }
+    let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity]
+    for (const s of lifted) {
+      const b = strokeBox(s)
+      x0 = Math.min(x0, b[0]); y0 = Math.min(y0, b[1]); x1 = Math.max(x1, b[2]); y1 = Math.max(y1, b[3])
+    }
+    // Room for the widest a resize can make a line (4x).
+    const pad = 4 * Math.max(...lifted.map((s) => s.width))
+    x0 -= pad; y0 -= pad; x1 += pad; y1 += pad
+    const w = x1 - x0
+    const h = y1 - y0
+    const dpr = window.devicePixelRatio || 1
+    const k = Math.min(zoom * dpr, Math.sqrt(4e6 / Math.max(w * h, 1)))
+    c.width = Math.max(1, Math.ceil(w * k))
+    c.height = Math.max(1, Math.ceil(h * k))
+    const ctx = c.getContext('2d')
+    if (!ctx) return
+    ctx.setTransform(k, 0, 0, k, -x0 * k, -y0 * k)
+    const t = performance.now()
+    for (const s of lifted) drawStroke(ctx, s)
+    perfSection('ink.lift', t)
+    c.style.left = `${(x0 + margin) * zoom}px`
+    c.style.top = `${y0 * zoom}px`
+    c.style.width = `${w * zoom}px`
+    c.style.height = `${h * zoom}px`
+    c.style.display = 'block'
+    liftBox.current = [x0, y0, x1, y1]
+  }, [lifted, zoom, margin])
+  useLayoutEffect(() => {
+    const c = liftRef.current
+    const b = liftBox.current
+    if (!c || !b || !drag) return
+    const sc = drag.scale
+    if (sc) {
+      c.style.transformOrigin = `${(sc.ax - b[0]) * zoom}px ${(sc.ay - b[1]) * zoom}px`
+      c.style.transform = `scale(${sc.f})`
+    } else {
+      c.style.transformOrigin = ''
+      c.style.transform = `translate(${drag.dx * zoom}px, ${drag.dy * zoom}px)`
+    }
+  }, [drag, lifted, zoom])
+
+  // How long the screen takes to answer each kind of drag, logged per gesture.
+  const meters = useRef(new Map<string, LatencyMeter>())
+  function measure(kind: string, e: React.PointerEvent): void {
+    noteInteraction()
+    perfActivity(kind)
+    let m = meters.current.get(kind)
+    if (!m) meters.current.set(kind, (m = new LatencyMeter(kind)))
+    m.input(e.timeStamp)
+  }
+  function measured(kind: string): void {
+    meters.current.get(kind)?.end()
+  }
 
   // The PDF on screen, sharp, once scrolling has stopped; until then the coarser page shows through.
   useEffect(() => {
@@ -501,7 +623,8 @@ export const PageView = memo(function PageView(p: Props) {
         return
       }
     }
-    if (e.pointerType === 'pen') ctl.penSeen()
+    // The pen near or on the screen: the models wait, and one running gives way (modelGate).
+    if (e.pointerType === 'pen') { ctl.penSeen(); noteInteraction() }
     if (e.button === 2 || e.buttons & 2) {
       if (e.pointerType === 'pen') {
         const [x, y] = toPage(e.clientX, e.clientY)
@@ -546,6 +669,8 @@ export const PageView = memo(function PageView(p: Props) {
       id: e.pointerId,
       lastClient: [e.clientX, e.clientY, pressureOf(e)]
     }
+    if (mode === 'erase') showReach(e)
+    else hideReach()
     if (mode === 'erase') {
       ctl.eraseStart()
       const [x, y] = toPage(e.clientX, e.clientY)
@@ -560,17 +685,21 @@ export const PageView = memo(function PageView(p: Props) {
       ctl.touchMove(e)
       if (!ctl.touchWrites()) return
     }
-    if (e.pointerType === 'pen') ctl.penSeen()
+    // The pen near or on the screen: the models wait, and one running gives way (modelGate).
+    if (e.pointerType === 'pen') { ctl.penSeen(); noteInteraction() }
     const cur = current.current
     if (!cur || cur.id !== e.pointerId) {
       if (!cur) {
         const [x, y] = toPage(e.clientX, e.clientY)
         ctl.hover(index, x, y)
         cursorFor(e)
+        showReach(e)
       }
       return
     }
+    if (cur.mode === 'erase') showReach(e)
     if (cur.mode === 'pen') {
+      perfActivity('pen')
       const coalesced = e.nativeEvent.getCoalescedEvents?.() ?? []
       const events: (PointerEvent | React.PointerEvent)[] = coalesced.length ? coalesced : [e]
       const live: LivePoint[] = []
@@ -599,15 +728,18 @@ export const PageView = memo(function PageView(p: Props) {
       const [nx, ny, nw, nh] = note.box
       const dx = Math.min(Math.max(x - sx, -margin - nx), size.width + margin - nx - nw)
       const dy = Math.min(Math.max(y - sy, -ny), size.height - ny - nh)
-      setDrag({ ids: new Set(note.strokeIds), noteId: note.id, dx, dy })
+      measure('moveNote', e)
+      setDrag({ ids: drag?.noteId === note.id ? drag.ids : new Set(note.strokeIds), noteId: note.id, dx, dy })
     } else if (cur.mode === 'moveInk') {
       if (!p.inkSelection || !selBox) return
       const [sx, sy] = cur.points[0]
       // The ink stays on the page and its margins.
       const dx = Math.min(Math.max(x - sx, -margin - selBox[0] + (drag?.dx ?? 0)), size.width + margin - selBox[0] - selBox[2] + (drag?.dx ?? 0))
       const dy = Math.min(Math.max(y - sy, -selBox[1] + (drag?.dy ?? 0)), size.height - selBox[1] - selBox[3] + (drag?.dy ?? 0))
+      measure('moveInk', e)
       setDrag({ ids: p.inkSelection, dx, dy })
     } else if (cur.mode === 'erase') {
+      measure('erase', e)
       ctl.eraseAt(index, x, y)
     } else if (cur.mode === 'region') {
       const [sx, sy] = cur.points[0]
@@ -625,6 +757,8 @@ export const PageView = memo(function PageView(p: Props) {
     const cur = current.current
     if (!cur || cur.id !== e.pointerId) return
     current.current = null
+    measured(cur.mode)
+    if (cur.mode === 'erase') ctl.eraseEnd()
     const [x, y] = toPage(e.clientX, e.clientY)
     const [sx, sy] = cur.points[0]
     if (cur.mode === 'pen') {
@@ -645,9 +779,12 @@ export const PageView = memo(function PageView(p: Props) {
       else if (tapped) ctl.tap(index, sx, sy)
       else ctl.selectInk(index, loop)
     } else if (cur.mode === 'moveInk') {
-      // A tap inside the box, like one anywhere else, clears the selection; a pen's wobble is not a move.
-      if (Math.hypot(x - sx, y - sy) * zoom < 10) ctl.selectInk(index, [])
-      else if (drag && (drag.dx !== 0 || drag.dy !== 0)) ctl.moveInk(index, drag.ids, drag.dx, drag.dy)
+      // A tap inside the box, like one anywhere else, clears the selection: quick and short. A slower
+      // drag moves the ink however little it went (6 Dec: a nudge of a few pixels was taken for a
+      // tap and the ink jumped back); only a pen's sub-pixel wobble is not a move.
+      const tapped = Math.hypot(x - sx, y - sy) * zoom < 10 && e.timeStamp - cur.start < INK_TAP_MS
+      if (tapped) ctl.selectInk(index, [])
+      else if (drag && Math.hypot(drag.dx, drag.dy) * zoom >= 1) ctl.moveInk(index, drag.ids, drag.dx, drag.dy)
       // Cleared in the same update as the move itself, so the ink never jumps back.
       setDrag(null)
     } else if (cur.mode === 'select') {
@@ -676,6 +813,7 @@ export const PageView = memo(function PageView(p: Props) {
   /** Forgets whatever the pointer was doing, leaving the page as it was. */
   function dropStroke(): void {
     if (current.current?.mode === 'pen') ctl.strokeCancelled()
+    if (current.current?.mode === 'erase') ctl.eraseEnd()
     current.current = null
     setRegionRect(null)
     setBandRect(null)
@@ -684,10 +822,36 @@ export const PageView = memo(function PageView(p: Props) {
     setDrag(null)
   }
 
-  /** The mouse cursor says what a drag will do before you press. */
+  // The eraser's reach, a circle around the pen tip while it hovers: faint with the pen, plain when
+  // it would erase (Eraser tool, or the pen's eraser button). Moved by hand, not by React, so it
+  // keeps up with the pen.
+  const reachRef = useRef<HTMLDivElement>(null)
+  function showReach(e: React.PointerEvent): void {
+    const el = reachRef.current
+    if (!el) return
+    const tool = ctl.toolRef.current
+    const erasing = tool === 'eraser' || (e.buttons & 32) !== 0 || current.current?.mode === 'erase'
+    const show = !p.readOnly && (e.pointerType === 'pen' ? tool === 'pen' || tool === 'eraser' : e.pointerType === 'mouse' && tool === 'eraser')
+    if (!show) { el.style.display = 'none'; return }
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
+    el.style.display = 'block'
+    el.style.transform = `translate(${e.clientX - r.left}px, ${e.clientY - r.top}px)`
+    el.classList.toggle('erasing', erasing)
+  }
+  function hideReach(): void {
+    if (reachRef.current) reachRef.current.style.display = 'none'
+  }
+
+  /** The cursor says what a drag will do before you press. The pen always gets the crosshair. */
   function cursorFor(e: React.PointerEvent): void {
-    if (e.pointerType !== 'mouse' || ctl.toolRef.current !== 'pen') return
     const el = e.currentTarget as HTMLElement
+    if (e.pointerType === 'pen') {
+      // Set here too, or the pen showed whatever the mouse last left (a text I-beam, 6 Dec).
+      const c = ctl.toolRef.current === 'select' ? '' : 'crosshair'
+      if (el.style.cursor !== c) el.style.cursor = c
+      return
+    }
+    if (e.pointerType !== 'mouse' || ctl.toolRef.current !== 'pen') return
     const [x, y] = toPage(e.clientX, e.clientY)
     const c = e.altKey ? 'crosshair'
       : ctl.noteAt(index, x, y) ? 'move'
@@ -724,7 +888,8 @@ export const PageView = memo(function PageView(p: Props) {
     const [nx, ny, nw, nh] = note.box
     const dx = Math.min(Math.max(x - g.sx, -margin - nx), size.width + margin - nx - nw)
     const dy = Math.min(Math.max(y - g.sy, -ny), size.height - ny - nh)
-    setDrag({ ids: new Set(note.strokeIds), noteId: note.id, dx, dy })
+    measure('grip', e)
+    setDrag({ ids: drag?.noteId === note.id ? drag.ids : new Set(note.strokeIds), noteId: note.id, dx, dy })
   }
 
   function onGripUp(e: React.PointerEvent): void {
@@ -732,6 +897,7 @@ export const PageView = memo(function PageView(p: Props) {
     if (!g || g.id !== e.pointerId) return
     e.stopPropagation()
     grab.current = null
+    measured('grip')
     if (drag?.noteId && (drag.dx !== 0 || drag.dy !== 0)) ctl.moveNote(index, drag.noteId, drag.dx, drag.dy)
     // Cleared in the same update as the move itself, so the note never jumps back.
     setDrag(null)
@@ -765,6 +931,7 @@ export const PageView = memo(function PageView(p: Props) {
     if (!g || g.id !== e.pointerId || !activeRegion) return
     e.stopPropagation()
     const [x, y] = toPage(e.clientX, e.clientY)
+    measure('region', e)
     setRegionDrag({ id: activeRegion.id, rect: adjustRegion(g.start, g.how, x - g.sx, y - g.sy, size.width, size.height) })
   }
 
@@ -773,6 +940,7 @@ export const PageView = memo(function PageView(p: Props) {
     if (!g || g.id !== e.pointerId) return
     e.stopPropagation()
     regionGrab.current = null
+    measured('region')
     if (regionDrag && activeRegion && regionDrag.rect.some((v, i) => v !== g.start[i])) ctl.setTargetRect(index, activeRegion.id, regionDrag.rect)
     setRegionDrag(null)
   }
@@ -812,6 +980,7 @@ export const PageView = memo(function PageView(p: Props) {
     const sy = g.py - g.ay
     const along = ((x - g.ax) * sx + (y - g.ay) * sy) / Math.max(sx * sx + sy * sy, 1e-6)
     const f = Math.min(4, Math.max(0.25, along))
+    measure('resize', e)
     setDrag({ ids: g.ids, noteId: g.noteId, dx: 0, dy: 0, scale: { ax: g.ax, ay: g.ay, f } })
   }
 
@@ -820,6 +989,7 @@ export const PageView = memo(function PageView(p: Props) {
     if (!g || g.id !== e.pointerId) return
     e.stopPropagation()
     sizeGrab.current = null
+    measured('resize')
     const f = drag?.scale?.f ?? 1
     if (Math.abs(f - 1) > 0.01) ctl.scaleInk(index, g.ids, f, [g.ax, g.ay])
     setDrag(null)
@@ -871,6 +1041,7 @@ export const PageView = memo(function PageView(p: Props) {
     if (!g || g.id !== e.pointerId) return
     e.stopPropagation()
     const [x] = toPage(e.clientX, e.clientY)
+    noteInteraction()
     const [bx, , bw] = g.box
     const dx = x - g.px
     const min = 40
@@ -952,6 +1123,7 @@ export const PageView = memo(function PageView(p: Props) {
       </div>
       {visible && <canvas ref={inkRef} className="ink-canvas" data-testid={`ink-${index}`} />}
       {visible && <canvas ref={inkDetailRef} className="detail-canvas" data-testid={`ink-detail-${index}`} />}
+      {visible && <canvas ref={liftRef} className="detail-canvas" data-testid={`ink-lifted-${index}`} />}
       <svg className="overlay" viewBox={viewBox} width={wrapW} height={wrapH}>
         {p.targets.map((t) => (
           <g key={t.id}>{targetShape(regionDrag && regionDrag.id === t.id ? { ...t, rects: [regionDrag.rect] } : t, t.id === p.activeTargetId, t.id === p.flashTargetId)}</g>
@@ -1016,6 +1188,7 @@ export const PageView = memo(function PageView(p: Props) {
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
         onPointerCancel={onPointerCancel}
+        onPointerLeave={hideReach}
         onContextMenu={onContextMenu}
         onDoubleClick={(e) => {
           if (lastPointer.current !== 'mouse') return
@@ -1024,6 +1197,9 @@ export const PageView = memo(function PageView(p: Props) {
           ctl.doubleClick(index, x, y)
         }}
       />
+      {/* Same box as the input layer above (inset 0), so its offsets place this at the pen tip. */}
+      <div ref={reachRef} className="eraser-reach" data-testid={`eraser-reach-${index}`}
+        style={{ width: ERASER_PIXELS * 2, height: ERASER_PIXELS * 2, marginLeft: -ERASER_PIXELS, marginTop: -ERASER_PIXELS }} />
       {selectedNote && (() => {
         const shown = notes.find((n) => n.id === selectedNote.id) ?? selectedNote
         return (

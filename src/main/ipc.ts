@@ -3,8 +3,8 @@ import { resourcePath } from './resourcePath'
 import { folderMovedOnce } from './appFolders'
 import { createHash, randomUUID } from 'node:crypto'
 import { promises as fs } from 'node:fs'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { freemem, homedir } from 'node:os'
+import { basename, join } from 'node:path'
 import chokidar, { FSWatcher } from 'chokidar'
 import type { AddOutcome, AddToMapOutcome, ChangeEvent, ManualDetails, PdfHints, RebuildCommit, RebuildInfo, RebuildResult, RebuildStart, SignInOutcome } from '../shared/api'
 import {
@@ -27,7 +27,8 @@ import {
 import { findArxivId, findDoi, newId, paperIdFor, safeSegment } from '../shared/ids'
 import { mapContains, mapShortName, suggestReferenceEdge } from '../shared/mapLogic'
 import { SettingsStore } from './settings'
-import { UsageLog } from './usageLog'
+import { gatherLogs, pruneLogs, UsageLog } from './usageLog'
+import { DEV_BUILD } from '../shared/build'
 import { PaperStore } from './storage/paperStore'
 import { MapStore } from './storage/mapStore'
 import { exists, readJson, writeAtomic } from './storage/atomic'
@@ -35,13 +36,15 @@ import { FileChange, fingerprint, keepVersion, layerFolders, listVersions, paper
 import { NullEngine, RecognitionEngine, recognizerChoice } from './recognition/engine'
 import { WindowsInkEngine } from './recognition/windowsInk'
 import { MathEngine } from './recognition/mathEngine'
+import { modelGate } from './recognition/modelGate'
+import { applyInkChanges, type LayerSave } from '../shared/layerDelta'
 import { VlmEngine } from './recognition/vlmEngine'
 import { WordChecker } from './recognition/wordChecker'
 import type { DoubtfulWord } from '../shared/wordCheck'
 import { labFiles, ModelMissingError, ModelStore } from './models/store'
 import { MODEL_PACKS, packsFor } from './models/catalog'
-import { Fetcher, defaultFetcher, Resolver } from './lookup/resolve'
-import { titleSimilarity } from './lookup/refText'
+import { Fetcher, defaultFetcher, Resolver } from '../shared/lookup/resolve'
+import { titleSimilarity } from '../shared/lookup/refText'
 import { purgeCache, touch } from './cache'
 import { fakeFetcher } from './lookup/fakeFetcher'
 import { writeAgentGuide } from './agentGuide'
@@ -49,37 +52,19 @@ import { htmlToPdf, ReadMathPicture } from './htmlToPdf'
 import { cleanPrintedLatex, PRINTED_MATH_PROMPT } from '../shared/reportMath'
 import { isHtmlFile } from '../shared/htmlReport'
 import { googleClient, googleClientFile } from './auth/config'
+import { addById, addFromFile, fetchPdfForStub, looksLikePdf, metaFromResolved, TODO_REPORT_PDF, waitsForReportPdf, type AddDeps } from '../shared/addPaper'
 import { SignInHandle, signInWithGoogle } from './auth/google'
-import { currentAuthorId } from '../shared/account'
+import { accountAuthorId, currentAuthorId } from '../shared/account'
 
 const PURGE_INTERVAL_MS = 6 * 60 * 60 * 1000
+/** Free memory a word check needs before it may load the handwriting model (about 3.5 GB) and leave room. */
+const WORD_CHECK_LOAD_FREE_BYTES = 5 * 1024 ** 3
 
 function previewsDir(): string {
   // Windows: %LOCALAPPDATA%\Obelus (PaperReader before 0.3.1, moved once). Elsewhere inside the settings folder.
   const local = process.env.LOCALAPPDATA
   const base = process.env.PAPER_READER_CACHE ?? (local ? folderMovedOnce(local, 'PaperReader', 'Obelus') : join(app.getPath('userData'), 'PaperReader'))
   return join(base, 'previews')
-}
-
-function metaFromResolved(p: ResolvedPaper, localHash = ''): NewMeta {
-  // A paper with neither identifier still needs an ID of its own.
-  const hash = localHash || createHash('sha256').update(p.title).digest('hex').slice(0, 12)
-  return {
-    id: paperIdFor(p.arxiv, p.doi, hash),
-    title: p.title,
-    authors: p.authors,
-    year: p.year,
-    venue: p.venue,
-    arxiv: p.arxiv,
-    doi: p.doi,
-    url: p.url
-  }
-}
-
-type NewMeta = Pick<PaperMeta, 'id' | 'title' | 'authors' | 'year' | 'venue' | 'arxiv' | 'doi' | 'url'>
-
-async function isPdf(bytes: Uint8Array): Promise<boolean> {
-  return Buffer.from(bytes.subarray(0, 1024)).includes('%PDF')
 }
 
 /** Deleting never destroys: files go to the Recycle Bin, where they can be restored. */
@@ -89,7 +74,27 @@ async function trash(path: string): Promise<void> {
 
 export async function registerIpc(getWindow: () => BrowserWindow | null): Promise<() => void> {
   const settings = new SettingsStore(app.getPath('userData'))
-  const usageLog = new UsageLog(join(app.getPath('userData'), 'usage-logs'))
+  // Both logs, usage (usage-*.jsonl) and performance (perf-*.jsonl), share one folder.
+  const logDir = join(app.getPath('userData'), 'logs')
+  await gatherLogs(['usage-logs', 'perf-logs'].map((d) => join(app.getPath('userData'), d)), logDir).catch(() => undefined)
+  const usageLog = new UsageLog(logDir)
+  /** Each open paper's ink as last saved, which the window's ink changes apply to. */
+  const savedInk = new Map<string, { seq: number; ink: InkFile }>()
+  const perfLog = new UsageLog(logDir, 'perf')
+  // Logs are kept 180 days and 1 GB in all (pruneLogs); checked at start and twice a day, as the
+  // app can stay open for days.
+  const prune = () => void pruneLogs([usageLog.files, perfLog.files]).catch(() => undefined)
+  prune()
+  setInterval(prune, 12 * 3_600_000).unref()
+  modelGate.onSpan = (s) => { void perfLog.append([{ type: 'model', ...s }]) }
+  const mainContext = () => {
+    const cpu: Record<string, number> = {}
+    for (const m of app.getAppMetrics()) {
+      const k = m.type === 'Tab' ? 'renderer' : m.type === 'GPU' ? 'gpu' : m.type === 'Browser' ? 'main' : 'other'
+      cpu[k] = Math.round((cpu[k] ?? 0) + m.cpu.percentCPUUsage)
+    }
+    return { model: modelGate.current(), freeMemMB: Math.round(freemem() / 2 ** 20), cpu }
+  }
   // Local models (downloaded on request into <userData>/models): the maths reader on Windows, the
   // handwriting reader on Linux. Files the lab scripts set up on the author's PCs are used as they are.
   const models = new ModelStore(join(app.getPath('userData'), 'models'), {
@@ -114,6 +119,14 @@ export async function registerIpc(getWindow: () => BrowserWindow | null): Promis
   const secondReader = engine instanceof WindowsInkEngine ? new VlmEngine({ files: packFiles('text') }) : null
   const wordChecker = engine instanceof WindowsInkEngine && secondReader ? new WordChecker(secondReader, (w) => engine.spell(w)) : null
   const wordCheckOn = async () => !!wordChecker && (await settings.get()).checkWords !== false && (await models.files('text')) !== null
+  /**
+   * The word check is a second opinion, worth less than a smooth pen. Loading its model takes about
+   * 3.5 GB: on 4 Dec, with 4 GB free, that left 500 MB, and writing, scrolling and dragging stalled
+   * for 0.2-0.85 s while it ran. So a check that would load it needs that much free memory; an idle
+   * maths model is unloaded to make it (it loads again when next needed). Without it, the words stay
+   * as Windows read them. Once loaded, it runs as before.
+   */
+  const wordCheckFits = async () => !!secondReader?.loaded() || modelGate.makeRoom(WORD_CHECK_LOAD_FREE_BYTES)
   // Equations in an HTML report with no LaTeX are read from their picture: by the handwriting model
   // (Qwen3.5 4B, measured best on printed symbols) when it is there, else by the maths model.
   const pictureVlm = engine instanceof VlmEngine ? engine : secondReader
@@ -148,13 +161,21 @@ export async function registerIpc(getWindow: () => BrowserWindow | null): Promis
   }
   let storeCache: { root: string; store: PaperStore } | null = null
   async function store(): Promise<PaperStore> {
-    const ws = await workspaceOf(await settings.get())
+    const s = await settings.get()
+    const ws = await workspaceOf(s)
     if (storeCache?.root !== ws.path) {
       storeCache = { root: ws.path, store: new PaperStore(ws.path) }
       // Tells Claude Code and other agents how to read the notes and link to them.
       void writeAgentGuide(ws.path).catch(() => undefined)
+      void recordAccount(storeCache.store, s)
     }
     return storeCache.store
+  }
+  /** Writes the signed-in account's name into the library, for the phone app (docs/android.md). */
+  async function recordAccount(st: PaperStore, s: AppSettings): Promise<void> {
+    const account = s.profile.account
+    if (!account) return
+    await st.recordIdentity(accountAuthorId(account), { name: account.name, email: account.email }).catch(() => undefined)
   }
   async function maps(): Promise<MapStore> {
     return new MapStore((await workspaceOf(await settings.get())).path)
@@ -222,7 +243,7 @@ export async function registerIpc(getWindow: () => BrowserWindow | null): Promis
     watcher = chokidar.watch(ws.path, { ignoreInitial: true, ignored })
     const handle = (p: string): void => {
       const norm = p.replace(/\\/g, '/')
-      const noteMatch = /^(.*\/papers\/[^/]+)\/(?:people\/[^/]+|group)\/(?:notes|answers)\/[^/]+\.md$/.exec(norm)
+      const noteMatch = /^(.*\/papers\/[^/]+)\/(?:people\/[^/]+|group)\/(?:notes|answers|fixes)\/[^/]+\.md$/.exec(norm)
       if (noteMatch) debounced(`notes:${noteMatch[1]}`, { kind: 'notes', folder: noteMatch[1] })
       else if (norm.endsWith('/paper.md')) {
         debounced('papers', { kind: 'papers' })
@@ -253,6 +274,51 @@ export async function registerIpc(getWindow: () => BrowserWindow | null): Promis
     return name ? (await store()).update(entry.meta.id, { short_name: name }) : entry
   }
 
+  /**
+   * Makes the PDF of an HTML report the phone added (it cannot: shared/addPaper.ts), as adding
+   * the report here would. The notes, if any were made since, stay where they are.
+   */
+  async function makeReportPdf(id: string): Promise<AddOutcome> {
+    const st = await store()
+    const entry = await st.get(id)
+    if (!entry || !waitsForReportPdf(entry.meta)) return entry ? { ok: true, entry } : { ok: false, reason: 'Paper not found.' }
+    await fs.mkdir(previewsDir(), { recursive: true })
+    const pdfPath = join(previewsDir(), `${newId('report')}.pdf`)
+    try {
+      await htmlToPdf(join(entry.folder, entry.meta.original!), pdfPath, { readMaths: await mathPictureReader() })
+      const done = await inTurn(async () => {
+        const now = await st.get(id)
+        if (!now || !waitsForReportPdf(now.meta)) return now
+        await st.add({ meta: now.meta, pdf: { path: pdfPath, move: true } })
+        const todo = (now.meta.todo ?? []).filter((t) => t !== TODO_REPORT_PDF)
+        return st.update(id, { todo: todo.length ? todo : undefined })
+      })
+      send({ kind: 'papers' })
+      return done ? { ok: true, entry: done } : { ok: false, reason: 'Paper not found.' }
+    } catch (e) {
+      return { ok: false, reason: `This report could not be turned into a PDF. ${(e as Error).message}` }
+    } finally {
+      await fs.rm(pdfPath, { force: true }).catch(() => undefined)
+    }
+  }
+
+  /** Reports the phone added are made into PDFs in the background, one at a time, once per run if one fails. */
+  const reportsTried = new Set<string>()
+  let makingReports = false
+  async function finishWaitingReports(st: PaperStore): Promise<void> {
+    if (makingReports) return
+    makingReports = true
+    try {
+      for (const e of st.list()) {
+        if (!waitsForReportPdf(e.meta) || reportsTried.has(e.meta.id)) continue
+        reportsTried.add(e.meta.id)
+        await makeReportPdf(e.meta.id)
+      }
+    } finally {
+      makingReports = false
+    }
+  }
+
   /** Finds a library paper by arXiv ID, DOI or, failing those, a very similar title. */
   async function findInLibrary(paper: ResolvedPaper | undefined, title: string): Promise<string> {
     const entries = await (await store()).refresh()
@@ -271,18 +337,29 @@ export async function registerIpc(getWindow: () => BrowserWindow | null): Promis
     return ''
   }
 
-  async function downloadPdf(url: string, dest: string): Promise<boolean> {
+  /** Downloads a PDF into the cache, for adding (shared/addPaper.ts). */
+  async function downloadPdf(url: string): Promise<string | null> {
     try {
       const res = await fetcher(url)
-      if (!res.ok) return false
+      if (!res.ok) return null
       const bytes = new Uint8Array(await res.arrayBuffer())
-      if (!(await isPdf(bytes))) return false
+      if (!looksLikePdf(bytes)) return null
+      await fs.mkdir(previewsDir(), { recursive: true })
+      const dest = join(previewsDir(), `${newId('add')}.pdf`)
       await writeAtomic(dest, bytes)
-      return true
+      return dest
     } catch {
-      return false
+      return null
     }
   }
+
+  const adder = async (): Promise<AddDeps> => ({
+    store: await store(),
+    finder: resolver,
+    hash: async (data) => createHash('sha256').update(data).digest('hex').slice(0, 12),
+    download: downloadPdf,
+    withMapName
+  })
 
   const handlers: Record<string, (...args: never[]) => unknown> = {
     getSettings: () => settings.get(),
@@ -343,6 +420,7 @@ export async function registerIpc(getWindow: () => BrowserWindow | null): Promis
         const next = await settings.update({ profile: { ...before.profile, account } })
         // This computer's own notes join the account's, so they follow it to other computers.
         const merged = await mergeEverywhere([before.profile.authorId], currentAuthorId(next))
+        if (storeCache) await recordAccount(storeCache.store, next)
         getWindow()?.focus()
         return { ok: true, settings: next, merged }
       } catch (e) {
@@ -366,7 +444,13 @@ export async function registerIpc(getWindow: () => BrowserWindow | null): Promis
       return mergeEverywhere(ids.filter((id) => id !== to), to)
     },
 
-    listPapers: async () => (await store()).refresh(),
+    listPapers: async () => {
+      const st = await store()
+      const list = await st.refresh()
+      void finishWaitingReports(st).catch(() => undefined)
+      return list
+    },
+    makeReportPdf: (id: string) => makeReportPdf(id),
     searchPapers: async (q: string) => (await store()).search(q, await author()),
     updatePaper: async (id: string, patch: Partial<PaperMeta>) => (await store()).update(id, patch),
     readPdf: async (id: string) => {
@@ -503,109 +587,41 @@ export async function registerIpc(getWindow: () => BrowserWindow | null): Promis
       if (err) throw new Error(err)
     },
 
-    addPaperFromFile: async (path: string, hints: PdfHints, title?: string, details?: ManualDetails, originalHtml?: string): Promise<AddOutcome> => {
-      const st = await store()
-      // A report's PDF differs with every conversion, so the report itself decides which paper it is.
-      const bytes = await fs.readFile(originalHtml ?? path)
-      const hash = createHash('sha256').update(bytes).digest('hex').slice(0, 12)
-      if (originalHtml) {
-        // Reports are not looked up online: a title search could match an unrelated published paper.
-        if (!title) return { ok: false, reason: 'A report needs a title.', needsTitle: true, titleGuess: hints.titleGuess }
-        const meta = {
-          id: paperIdFor('', '', hash), title, authors: details?.authors ?? [], year: details?.year ?? null,
-          venue: '', arxiv: '', doi: '', url: details?.url ?? ''
-        }
-        const existed = !!(await st.get(meta.id))
-        let entry = await st.add({ meta, pdf: { path, move: true } })
-        if (!existed) {
-          const name = /\.htm$/i.test(originalHtml) ? 'original.htm' : 'original.html'
-          await fs.copyFile(originalHtml, join(entry.folder, name))
-          entry = await st.update(entry.meta.id, { original: name })
-        }
-        return { ok: true, entry, existed }
-      }
-      if (title) {
-        const entry = await st.add({
-          meta: {
-            id: paperIdFor('', '', hash), title, authors: details?.authors ?? [], year: details?.year ?? null,
-            venue: '', arxiv: '', doi: '', url: details?.url ?? ''
-          },
-          pdf: { path, move: false }
-        })
-        return { ok: true, entry }
-      }
-      const text = hints.firstPageText
-      let found: ResolvedPaper | null = null
-      try {
-        const arxiv = findArxivId(text) || findArxivId(path.replace(/.*[\\/]/, '').replace(/\.pdf$/i, ''))
-        if (arxiv) found = await resolver.byArxivId(arxiv)
-        const doi = findDoi(text)
-        if (!found && doi) found = await resolver.byDoi(doi)
-        if (!found && hints.titleGuess) found = await resolver.byTitle(hints.titleGuess)
-      } catch {
-        /* offline or a service is down: ask for the title */
-      }
-      if (!found) {
-        return { ok: false, reason: 'No details found for this PDF.', needsTitle: true, titleGuess: hints.titleGuess }
-      }
-      const meta = metaFromResolved(found, hash)
-      const existed = !!(await st.get(meta.id))?.meta.has_pdf
-      const entry = await withMapName(await st.add({ meta, pdf: { path, move: false } }))
-      return { ok: true, entry, existed }
-    },
-
-    addPaperById: async (text: string, stubOnly = false): Promise<AddOutcome> => {
-      const st = await store()
-      let found: ResolvedPaper | null = null
-      try {
-        const arxiv = findArxivId(text)
-        const doi = findDoi(text)
-        if (arxiv) found = await resolver.byArxivId(arxiv)
-        else if (doi) found = await resolver.byDoi(doi)
-        else if (text.trim().split(/\s+/).length >= 3) found = await resolver.byTitle(text.trim())
-      } catch {
-        return { ok: false, reason: 'The lookup failed. Check the connection and try again.' }
-      }
-      if (!found) return { ok: false, reason: 'No paper found for that ID.' }
-      const meta = metaFromResolved(found)
-      const prior = await st.get(meta.id)
-      if (prior && (prior.meta.has_pdf || stubOnly)) return { ok: true, entry: prior, existed: true }
-      if (stubOnly || !found.pdfUrl) {
-        const entry = await withMapName(await st.add({ meta }))
-        return { ok: true, entry }
-      }
-      const tmp = join(previewsDir(), `${newId('add')}.pdf`)
-      if (!(await downloadPdf(found.pdfUrl, tmp))) {
-        const entry = await withMapName(await st.add({ meta }))
-        return { ok: true, entry }
-      }
-      const entry = await withMapName(await st.add({ meta, pdf: { path: tmp, move: true } }))
-      return { ok: true, entry }
-    },
-
-    fetchPdfForStub: async (id: string): Promise<AddOutcome> => {
-      const st = await store()
-      const entry = await st.get(id)
-      if (!entry) return { ok: false, reason: 'Paper not found.' }
-      let found: ResolvedPaper | null = null
-      try {
-        if (entry.meta.arxiv) found = await resolver.byArxivId(entry.meta.arxiv)
-        else if (entry.meta.doi) found = await resolver.byDoi(entry.meta.doi)
-        else found = await resolver.byTitle(entry.meta.title)
-      } catch {
-        /* reported below */
-      }
-      if (!found?.pdfUrl) return { ok: false, reason: 'No open PDF found' }
-      const tmp = join(previewsDir(), `${newId('add')}.pdf`)
-      if (!(await downloadPdf(found.pdfUrl, tmp))) return { ok: false, reason: 'No open PDF found' }
-      // Keeps the stub's own ID, so it is filled in and not duplicated.
-      const updated = await withMapName(await st.add({ meta: { ...metaFromResolved(found), id }, pdf: { path: tmp, move: true } }))
-      return { ok: true, entry: updated }
-    },
+    addPaperFromFile: async (path: string, hints: PdfHints, title?: string, details?: ManualDetails, originalHtml?: string): Promise<AddOutcome> =>
+      addFromFile(await adder(), {
+        path, bytes: await fs.readFile(originalHtml ?? path), name: basename(path), hints, title, details,
+        original: originalHtml ? { path: originalHtml, name: basename(originalHtml) } : undefined
+      }),
+    addPaperById: async (text: string, stubOnly = false): Promise<AddOutcome> => addById(await adder(), text, stubOnly),
+    fetchPdfForStub: async (id: string): Promise<AddOutcome> => fetchPdfForStub(await adder(), id),
 
     loadLayer: async (paperId: string) => (await store()).loadLayer(paperId, await author()),
-    saveLayer: async (paperId: string, layer: Layer) =>
-      inTurn(async () => (await store()).saveLayer(paperId, await author(), layer)),
+    saveLayer: async (paperId: string, save: LayerSave): Promise<{ needFull?: boolean } | void> =>
+      inTurn(async () => {
+        const who = await author()
+        const key = `${paperId}|${who}`
+        let ink: InkFile | undefined
+        if (save.ink) {
+          ink = save.ink
+          savedInk.set(key, { seq: save.inkSeq ?? 0, ink })
+        } else if (save.inkDelta) {
+          const held = savedInk.get(key)
+          const strokes = held && held.seq === save.inkDelta.base ? applyInkChanges(held.ink.strokes, save.inkDelta) : null
+          if (!held || !strokes) return { needFull: true }
+          ink = { ...held.ink, strokes }
+          savedInk.set(key, { seq: save.inkDelta.seq, ink })
+        }
+        // Notes loaded under another identity are joined with what is saved (PaperStore.saveLayer),
+        // which needs the whole ink.
+        if (!ink && save.annotations.authorId && save.annotations.authorId !== who) {
+          ink = savedInk.get(key)?.ink
+          if (!ink) return { needFull: true }
+        }
+        const st = await store()
+        // The ink file is written only when the ink changed.
+        if (ink) await st.saveLayer(paperId, who, { annotations: save.annotations, ink })
+        else await st.saveAnnotations(paperId, who, save.annotations)
+      }),
     saveRegionImage: async (paperId: string, targetId: string, png: Uint8Array) =>
       (await store()).saveRegionImage(paperId, await author(), targetId, png),
 
@@ -616,6 +632,11 @@ export async function registerIpc(getWindow: () => BrowserWindow | null): Promis
     deleteSideNote: async (path: string) => trash((await store()).sideNotePath(path)),
     listAnswers: async (paperId: string) => (await store()).listAnswers(paperId, await author()),
     deleteAnswer: async (path: string) => trash((await store()).answerPath(path)),
+    listNoteFixes: async (paperId: string) => (await store()).listNoteFixes(paperId, await author()),
+    removeNoteFixes: async (paths: string[]) => {
+      const st = await store()
+      for (const p of paths) await st.removeNoteFix(p)
+    },
     deletePaper: async (id: string) => {
       const st = await store()
       await trash(await st.takePaperFolder(id))
@@ -632,10 +653,11 @@ export async function registerIpc(getWindow: () => BrowserWindow | null): Promis
     /** Whether words Windows could not read are checked: switched on (the default) and the handwriting model is there. */
     wordCheckReady: wordCheckOn,
     checkWords: async (lines: number[][][], words: DoubtfulWord[], alternatives: string[][], vocabulary: string[]) =>
-      (await wordCheckOn()) ? wordChecker!.check(lines, words, alternatives, vocabulary).catch(() => []) : [],
+      (await wordCheckOn()) && (await wordCheckFits()) ? wordChecker!.check(lines, words, alternatives, vocabulary).catch(() => []) : [],
     recognizeMath: (image: string) => mathEngine.recognize(image),
     /** Whether maths inside notes is found and read: switched on (the default) and the model is there. */
     mathReady: async () => (await settings.get()).findMaths !== false && (await models.files('math')) !== null,
+    interacting: async () => { modelGate.interacting() },
     listModels: async () => Promise.all(packsFor().map((p) => models.status(p.id))),
     downloadModel: async (id: ModelPackId) => {
       try {
@@ -675,9 +697,9 @@ export async function registerIpc(getWindow: () => BrowserWindow | null): Promis
       }
       const previewId = newId('p')
       const path = join(previewsDir(), `${previewId}.pdf`)
-      if (!(await downloadPdf(outcome.paper.pdfUrl, path))) {
-        return { ok: false, reason: 'No open PDF found', searchText: outcome.paper.title }
-      }
+      const got = await downloadPdf(outcome.paper.pdfUrl)
+      if (!got) return { ok: false, reason: 'No open PDF found', searchText: outcome.paper.title }
+      await fs.rename(got, path)
       openPreviews.add(path)
       await purge().catch(() => undefined)
       const preview = { previewId, path, paper: outcome.paper }
@@ -693,7 +715,7 @@ export async function registerIpc(getWindow: () => BrowserWindow | null): Promis
     addPreview: async (preview: PreviewItem, citingPaperId: string, fromMapId: string): Promise<AddOutcome> => {
       const st = await store()
       if (!(await exists(preview.path))) return { ok: false, reason: 'The preview has expired. Open it again.' }
-      const meta = metaFromResolved(preview.paper, preview.previewId)
+      const meta = await metaFromResolved(preview.paper, (await adder()).hash, preview.previewId)
       const entry = await withMapName(await st.add({ meta, pdf: { path: preview.path, move: true } }))
       openPreviews.delete(preview.path)
       for (const [k, v] of previewCache) if (v.path === preview.path) previewCache.delete(k)
@@ -752,9 +774,17 @@ export async function registerIpc(getWindow: () => BrowserWindow | null): Promis
     },
 
     logUsage: async (events: UsageEvent[]) => {
-      // The setting is checked here too, so nothing is written once logging is off.
-      if (!(await settings.get()).usageLog || !Array.isArray(events)) return
+      // Always on in public builds; a development build can switch it off, and then nothing is written.
+      if (!Array.isArray(events) || (DEV_BUILD && !(await settings.get()).usageLog)) return
       await usageLog.append(events.filter((e) => e && typeof e.ms === 'number' && typeof e.type === 'string'))
+    },
+    logPerf: async (records: Array<Record<string, unknown> & { ms: number; type: string }>) => {
+      if (!Array.isArray(records)) return
+      const ok = records.filter((r) => r && typeof r.ms === 'number' && typeof r.type === 'string')
+      // A slow stretch gets what only the main process knows: which model was running, free memory,
+      // and how busy the app's own processes were (the GPU process draws the screen).
+      for (const r of ok) if (r.type === 'jank') Object.assign(r, mainContext())
+      await perfLog.append(ok)
     },
     usageLogFolder: () => usageLog.dir,
     openUsageLogFolder: async () => {

@@ -207,6 +207,14 @@ describe('a note moved next to another (27 Nov)', () => {
     expect(joinMovedNote(under, 'NEXT', at(60))?.read).toBe(false)
     expect(under.annotations.marginNotes[0].text).toBe('first line\nsecond')
   })
+  it('joins a typed note with a note read as words and formulas, keeping both texts (4 Dec)', () => {
+    const pieces = [{ kind: 'text' as const, text: 'values for', strokeIds: ['w0'] }, { kind: 'math' as const, text: 'r_\\tau', strokeIds: ['w1'] }]
+    const d = doc({ LOSS: script('l', 0, 100, 4, 0), WEIGHT: script('w', 46, 101, 6, 30) },
+      { LOSS: { text: 'Value network computes', corrected: true }, WEIGHT: { text: 'values for $r_\\tau$', pieces } })
+    expect(joinMovedNote(d, 'LOSS', at(60))).toEqual({ into: 'WEIGHT', read: false })
+    expect(d.annotations.marginNotes).toHaveLength(1)
+    expect(d.annotations.marginNotes[0]).toMatchObject({ text: 'Value network computes values for $r_\\tau$', corrected: true, pieces: undefined })
+  })
   it('leaves a typed note alone when the other note has no text yet to join it with', () => {
     const d = doc({ LOSS: script('l', 0, 100, 4, 0), WEIGHT: script('w', 46, 101, 6, 30) }, { LOSS: { text: '' }, WEIGHT: { text: 'Weight', corrected: true } })
     expect(joinMovedNote(d, 'WEIGHT', at(60))).toBeUndefined()

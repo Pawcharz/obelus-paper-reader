@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The start screen before Android 12 (later ones draw it from the launch theme): the icon's
+     navy with the Obelus mark in the middle. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@color/ic_launcher_background" />
+    <item android:drawable="@drawable/ic_obelus_foreground" android:gravity="center"
+        android:width="216dp" android:height="216dp" />
+</layer-list>

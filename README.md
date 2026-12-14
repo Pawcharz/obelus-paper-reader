@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Pawcharz/obelus-paper-reader/releases/latest"><img alt="Download for Windows and Linux" src="https://img.shields.io/github/v/release/Pawcharz/obelus-paper-reader?label=Download&style=for-the-badge&color=FF7A2F"></a>
+  <a href="https://github.com/Pawcharz/obelus-paper-reader/releases/latest"><img alt="Download for Windows, Linux and Android" src="https://img.shields.io/github/v/release/Pawcharz/obelus-paper-reader?label=Download&style=for-the-badge&color=FF7A2F"></a>
   &nbsp;
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-1B2440?style=for-the-badge"></a>
   &nbsp;
@@ -63,6 +63,7 @@ Tap `[12]` to preview the cited paper right away, add it to your library, or dro
    |---|---|---|
    | **Windows 10 / 11** | `Obelus-Setup-<version>.exe` | Run it. The installer isn't signed (signing costs money), so Windows shows a blue SmartScreen box once: click **More info** → **Run anyway**. |
    | **Linux** (x64) | `Obelus-<version>-x86_64.AppImage` | `chmod +x Obelus-*.AppImage`, then run it. |
+   | **Android 8+** (64-bit phones) | `Obelus-<version>.apk` | Open it on the phone and allow installing from your browser or file manager. Keep the library folder on the phone with a sync app such as FolderSync, then choose that folder. |
 
 2. On first start, choose a folder for your library (any folder; a OneDrive one syncs between computers).
 3. Click **Add** and paste an arXiv ID, such as `1706.03762`, or a DOI, or pick a PDF. Open it and start reading.
@@ -142,7 +143,8 @@ Everything stays on your computer, apart from looking up papers:
 - **Search the web** (offered when nothing is found) opens Google in your browser; the address can be changed in Settings.
 - Handwriting is recognized on your computer: by Windows, or by the downloaded models, which run offline. The models come from **Hugging Face** and the program that runs them from **llama.cpp's GitHub releases**, each file checked against a fixed checksum.
 - **Sign in with Google** (optional, the account button at the top of the left rail) opens Google's page in your browser. The app asks only who you are (name, email, account id), gets no access to your Google data, and keeps no token: the account is used to name the folder your notes go into.
-- An optional **usage log** (the record button in the left rail, off by default) writes what you do to local files, for finding bugs. It is never sent anywhere.
+- A **usage log** records what you do in the app and how long it takes, to local files, for finding what is slow or broken. It is never sent anywhere, is kept 180 days (at most 1 GB), and is in **Settings → Open the log folder**.
+- On **Android**, handwriting is read on the phone by Google's ML Kit; its English reader (about 20 MB) is downloaded from Google once, when the phone asks.
 
 </details>
 
@@ -174,6 +176,7 @@ Press `?` in the app for the full list. The main ones:
 - On Linux, handwriting is read by a downloaded model: it needs about 4 GB of free memory, takes around ten seconds or more per note, and hasn't been tried on many Linux machines yet. Handwritten maths on Linux comes out inside the text, as `$…$`.
 - On Linux, a pen works in an X11 session; under Wayland some Electron apps ignore pen input.
 - No macOS build yet, and the installers aren't signed.
+- The Android app has no local maths models (handwritten maths is read as words), no lasso, and can't sign in with Google yet: choose **Write as someone else** and pick your account.
 - Typed maths (`$…$`) works everywhere, in both modes.
 
 ## For developers
@@ -204,6 +207,7 @@ GitHub Actions runs the checks and builds both installers on every push; a versi
 | `src/main/recognition` | Handwriting recognition. `resources/ink-sidecar.ps1` talks to Windows Ink; `llamaServer.ts` runs the local models (maths on Windows, text on Linux) with llama.cpp; other engines can implement `RecognitionEngine` in `engine.ts` |
 | `src/main/models` | The downloadable models: pinned files and checksums (`catalog.ts`), resumable downloads, where they are kept |
 | `src/renderer` | The interface: library, reader, notes pane, maps |
+| `src/mobile`, `android` | The Android app (Capacitor): the same library files, read and written on the phone; see `docs/android.md` |
 | `src/shared` | Logic shared by both, mostly pure and unit tested: telling writing from underlines and circles, grouping strokes into notes, placing typed notes, maths from PDF text |
 | `tests/unit`, `tests/e2e` | Unit and end-to-end tests |
 

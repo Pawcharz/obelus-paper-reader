@@ -1,0 +1,117 @@
+apply plugin: 'com.android.application'
+
+def androidxAppCompatVersion = rootProject.ext.androidxAppCompatVersion
+def androidxCoordinatorLayoutVersion = rootProject.ext.androidxCoordinatorLayoutVersion
+def coreSplashScreenVersion = rootProject.ext.coreSplashScreenVersion
+def junitVersion = rootProject.ext.junitVersion
+def androidxJunitVersion = rootProject.ext.androidxJunitVersion
+def androidxEspressoCoreVersion = rootProject.ext.androidxEspressoCoreVersion
+
+// Google sign-in: the OAuth "Web application" client id of the same Google Cloud project as the
+// desktop's sign-in, kept out of git in android/google-signin.properties (webClientId=...).
+// Without it the app builds and says sign-in is not set up. See docs/android.md.
+def signIn = new Properties()
+def signInFile = rootProject.file('google-signin.properties')
+if (signInFile.exists()) signInFile.withInputStream { signIn.load(it) }
+
+// The number of commits on this branch, for versionCode (1 if git is not there).
+def commitCount() {
+    try {
+        def p = ["git", "rev-list", "--count", "HEAD"].execute(null, rootDir)
+        p.waitFor()
+        return p.text.trim().toInteger()
+    } catch (ignored) {
+        return 1
+    }
+}
+
+// Signing the APK for a release (docs/android.md, "Releasing"): android/keystore.properties, not
+// committed, names the key (storeFile, storePassword, keyAlias, keyPassword). Without it, release
+// builds are unsigned; debug builds are always signed with this computer's debug key.
+def releaseKey = new Properties()
+def releaseFile = rootProject.file('keystore.properties')
+if (releaseFile.exists()) releaseFile.withInputStream { releaseKey.load(it) }
+
+android {
+    namespace = "io.github.pawcharz.obelus"
+    compileSdk = rootProject.ext.compileSdkVersion
+    defaultConfig {
+        applicationId "io.github.pawcharz.obelus"
+        minSdkVersion rootProject.ext.minSdkVersion
+        // Rises with every commit, so the phone always takes a newer APK as an update.
+        versionCode commitCount()
+        // The app's version, as on the computer (package.json), and which build: 0.4.0 (183).
+        versionName new groovy.json.JsonSlurper().parse(rootProject.file('../package.json')).version + " (" + commitCount() + ")"
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        resValue "string", "google_web_client_id", signIn.getProperty('webClientId', '').trim()
+        // A smaller APK to send to a phone (under 10 MB, so it can be uploaded anywhere):
+        // ./gradlew assembleDebug -PphoneOnly keeps only the 64-bit ARM libraries (ML Kit's handwriting
+        // reader has one per processor type), compresses them, and shrinks the code. Not for the emulator;
+        // -Pshrink alone shrinks the code for every processor, to try that on the emulator.
+        if (project.hasProperty('phoneOnly')) ndk { abiFilters 'arm64-v8a' }
+        aaptOptions {
+             // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
+             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
+            ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+        }
+    }
+    buildFeatures {
+        resValues = true
+    }
+    if (project.hasProperty('phoneOnly')) {
+        packaging { jniLibs { useLegacyPackaging = true } }
+    }
+    signingConfigs {
+        if (releaseFile.exists()) {
+            release {
+                storeFile file(releaseKey.getProperty('storeFile'))
+                storePassword releaseKey.getProperty('storePassword')
+                keyAlias releaseKey.getProperty('keyAlias')
+                keyPassword releaseKey.getProperty('keyPassword')
+            }
+        }
+    }
+    buildTypes {
+        debug {
+            if (project.hasProperty('phoneOnly') || project.hasProperty('shrink')) {
+                minifyEnabled true
+                shrinkResources true
+                proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            }
+        }
+        release {
+            if (releaseFile.exists()) signingConfig signingConfigs.release
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+}
+
+dependencies {
+    implementation fileTree(include: ['*.jar'], dir: 'libs')
+    implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+    implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
+    implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
+    implementation project(':capacitor-android')
+    // Sign in with Google through Android's Credential Manager.
+    implementation "androidx.credentials:credentials:1.5.0"
+    implementation "androidx.credentials:credentials-play-services-auth:1.5.0"
+    implementation "com.google.android.libraries.identity.googleid:googleid:1.1.1"
+    // Reading handwriting written with a pen (HandwritingPlugin); its models download on first use.
+    implementation "com.google.mlkit:digital-ink-recognition:18.1.0"
+    testImplementation "junit:junit:$junitVersion"
+    androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
+    androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
+}
+
+apply from: 'capacitor.build.gradle'
+
+try {
+    def servicesJSON = file('google-services.json')
+    if (servicesJSON.text) {
+        apply plugin: 'com.google.gms.google-services'
+    }
+} catch(Exception e) {
+    logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
+}

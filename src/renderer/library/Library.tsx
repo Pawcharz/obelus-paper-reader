@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { PaperEntry, ReadStatus, paperLabel } from '../../shared/types'
+import { PaperEntry, ReadStatus, finishedOn, paperLabel } from '../../shared/types'
 import { extractHints } from '../reader/pdf'
 import { isHtmlFile } from '../../shared/htmlReport'
+import { waitsForReportPdf } from '../../shared/addPaper'
 import { askConfirm } from '../confirm'
 import { TagInput } from './TagInput'
 import { DetailsDialog, DetailsForm, detailsFor, patchFrom } from './DetailsDialog'
@@ -352,8 +353,14 @@ export function Library({ onOpen, notify, onBusy, onDeleted, onReplacing }: Prop
       return
     }
     setBusy(true)
-    const done = onBusy(`Downloading ${e.meta.title}`)
-    const r = await window.api.fetchPdfForStub(e.meta.id).finally(done)
+    const report = waitsForReportPdf(e.meta)
+    const done = onBusy(report ? `Making the PDF of ${e.meta.title}` : `Downloading ${e.meta.title}`)
+    const r = await (report ? window.api.makeReportPdf(e.meta.id) : window.api.fetchPdfForStub(e.meta.id)).finally(done)
+    if (report) {
+      setBusy(false)
+      if (r.ok) { await reload(); onOpen(r.entry) } else notify(r.reason)
+      return
+    }
     setBusy(false)
     if (r.ok) {
       await reload()
@@ -371,6 +378,13 @@ export function Library({ onOpen, notify, onBusy, onDeleted, onReplacing }: Prop
 
   async function renamePaper(p: PaperEntry, short_name: string): Promise<void> {
     await window.api.updatePaper(p.meta.id, { short_name })
+    await reload()
+  }
+
+  /** Marking a paper read or skimmed dates it today; any other status drops the date. */
+  async function changeStatus(p: PaperEntry, status: ReadStatus): Promise<void> {
+    const read_on = finishedOn(p.meta, status)
+    await window.api.updatePaper(p.meta.id, { status, read_on })
     await reload()
   }
 
@@ -396,6 +410,7 @@ export function Library({ onOpen, notify, onBusy, onDeleted, onReplacing }: Prop
           <option value="">All</option>
           <option value="unread">Unread</option>
           <option value="reading">Reading</option>
+          <option value="skimmed">Skimmed</option>
           <option value="read">Read</option>
         </select>
         <div className="spacer" style={{ flex: 1 }} />
@@ -439,7 +454,7 @@ export function Library({ onOpen, notify, onBusy, onDeleted, onReplacing }: Prop
                   </td>
                   <td className="title-cell">
                     {p.meta.title}
-                    {!p.meta.has_pdf && <span className="stub-mark">no PDF</span>}
+                    {!p.meta.has_pdf && <span className="stub-mark">{waitsForReportPdf(p.meta) ? 'report added on the phone: PDF not made yet' : 'no PDF'}</span>}
                   </td>
                   <td>{p.meta.authors.slice(0, 3).join(', ')}{p.meta.authors.length > 3 ? ' et al.' : ''}</td>
                   <td>{p.meta.year ?? ''}</td>
@@ -454,10 +469,17 @@ export function Library({ onOpen, notify, onBusy, onDeleted, onReplacing }: Prop
                       <TagInput have={p.meta.tags} all={allTags} onAdd={(t) => void changeTags(p, [...new Set([...p.meta.tags, t])])} />
                     </div>
                   </td>
-                  <td>
-                    <span className={`status-dot status-${p.meta.status}`} />
-                    {p.meta.status}
-                    {p.meta.read_on ? ` on ${p.meta.read_on}` : ''}
+                  <td className="status-cell" onClick={(e) => e.stopPropagation()}>
+                    <label className="status-pick" title="Change the reading status">
+                      <span className={`status-dot status-${p.meta.status}`} />
+                      <select value={p.meta.status} data-testid="row-status" onChange={(e) => void changeStatus(p, e.target.value as ReadStatus)}>
+                        <option value="unread">unread</option>
+                        <option value="reading">reading</option>
+                        <option value="skimmed">skimmed</option>
+                        <option value="read">read</option>
+                      </select>
+                    </label>
+                    {p.meta.read_on && <div className="hint read-on">on {p.meta.read_on}</div>}
                   </td>
                   <td onClick={(e) => e.stopPropagation()}>
                     {p.meta.url ? (

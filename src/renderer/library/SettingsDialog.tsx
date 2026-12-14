@@ -12,9 +12,11 @@ interface Props {
   /** Changing the library folder takes effect at once, without Save. */
   onSwitchWorkspace: (id: string) => void
   onAddWorkspace: () => void
+  /** Development builds only: switches the usage log, after asking. */
+  onToggleUsageLog?: () => void
 }
 
-export function SettingsDialog({ settings, onClose, onSaved, onSwitchWorkspace, onAddWorkspace }: Props) {
+export function SettingsDialog({ settings, onClose, onSaved, onSwitchWorkspace, onAddWorkspace, onToggleUsageLog }: Props) {
   const [recognizers, setRecognizers] = useState<string[]>([])
   // The languages ticked; none ticked means every installed one. An older single choice carries over.
   const [chosen, setChosen] = useState<string[]>(settings.recognizers?.length ? settings.recognizers : settings.recognizer ? [settings.recognizer] : [])
@@ -189,8 +191,17 @@ export function SettingsDialog({ settings, onClose, onSaved, onSwitchWorkspace, 
           <input type="number" min={0.05} step={0.5} value={gb} onChange={(e) => setGb(Number(e.target.value))} />
         </label>
         <div className="hint">
-          Usage log: switched on and off with the button at the top right. One file per day, kept on this computer only.
-          <div><button data-testid="open-usage-logs" onClick={() => void window.api.openUsageLogFolder()}>Open the usage log folder</button></div>
+          Logs: what you do in the app and how smoothly it runs, one file per day, kept on this computer
+          only (nothing is sent anywhere) for 180 days, 1 GB at most. If something goes wrong, you can send
+          these files with your report.
+          <div>
+            <button data-testid="open-usage-logs" onClick={() => void window.api.openUsageLogFolder()}>Open the log folder</button>
+            {onToggleUsageLog && (
+              <button data-testid="log-toggle" onClick={onToggleUsageLog}>
+                {settings.usageLog ? 'Turn the usage log off' : 'Turn the usage log on'}
+              </button>
+            )}
+          </div>
         </div>
         <div className="row">
           <button onClick={onClose}>Cancel</button>

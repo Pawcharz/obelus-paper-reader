@@ -3,8 +3,8 @@ import { promises as fs, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs'
 import { referenceEntryAt, TextItemLike, Word, wordsFromItems } from '../../src/shared/pageText'
-import { guessTitle } from '../../src/main/lookup/refText'
-import { Resolver } from '../../src/main/lookup/resolve'
+import { guessTitle } from '../../src/shared/lookup/refText'
+import { Resolver } from '../../src/shared/lookup/resolve'
 
 const DIR = process.env.REAL_PDF_DIR ?? ''
 

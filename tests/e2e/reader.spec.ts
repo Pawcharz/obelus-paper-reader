@@ -35,6 +35,14 @@ function hline(x0: number, x1: number, y: number): [number, number][] {
   return out
 }
 
+/**
+ * A short pen touch on a note written into in the last 5 s, where the writing got to, is punctuation
+ * for it (Reader.tsx FRESH_NOTE_MS). A test that taps such a note to open it waits this long first.
+ */
+async function pastFreshNote(page: Page): Promise<void> {
+  await page.waitForTimeout(5200)
+}
+
 /** A squiggle that looks like a written word and lands in blank space. */
 function writing(x: number, y: number, w = 24): [number, number][] {
   const out: [number, number][] = []
@@ -171,7 +179,7 @@ test('note-first linking joins an existing note to a new mark', async () => {
   await expect
     .poll(async () => (await layerOf(run.page, entry.meta.id)).annotations.marginNotes.length, { timeout: 10000 })
     .toBe(1)
-  await run.page.waitForTimeout(2000)
+  await pastFreshNote(run.page)
   const note = (await layerOf(run.page, entry.meta.id)).annotations.marginNotes[0]
   const [x, y, w, h] = note.box
   await penStroke(run.page, 0, [[x + w / 2, y + h / 2], [x + w / 2 + 0.5, y + h / 2]], 'pen', 0)
@@ -363,6 +371,7 @@ test('a slightly shaky pen tap selects a note, and a tap on nothing leaves no ma
   const entry = await openSample(run)
   await penStroke(run.page, 0, writing(-100, 300))
   await expect.poll(async () => (await layerOf(run.page, entry.meta.id)).annotations.marginNotes.length, { timeout: 10000 }).toBe(1)
+  await pastFreshNote(run.page)
   const note = (await layerOf(run.page, entry.meta.id)).annotations.marginNotes[0]
   const [x, y, w, h] = note.box
   const strokesBefore = (await layerOf(run.page, entry.meta.id)).ink.strokes.length
@@ -383,7 +392,7 @@ test('linking can be left without a keyboard: Cancel, a tap elsewhere, or anothe
   const entry = await openSample(run)
   await penStroke(run.page, 0, writing(-140, 400))
   await expect.poll(async () => (await layerOf(run.page, entry.meta.id)).annotations.marginNotes.length, { timeout: 10000 }).toBe(1)
-  await run.page.waitForTimeout(2000)
+  await pastFreshNote(run.page)
   const [x, y, w, h] = (await layerOf(run.page, entry.meta.id)).annotations.marginNotes[0].box
   const tapNote = () => penStroke(run.page, 0, [[x + w / 2, y + h / 2], [x + w / 2 + 0.3, y + h / 2]], 'pen', 0)
 
@@ -435,7 +444,7 @@ test('while linking, a circle drawn next to fresh writing becomes the link, not 
   const entry = await openSample(run)
   await penStroke(run.page, 0, writing(-140, 400))
   await expect.poll(async () => (await layerOf(run.page, entry.meta.id)).annotations.marginNotes.length, { timeout: 10000 }).toBe(1)
-  await run.page.waitForTimeout(1200)
+  await pastFreshNote(run.page)
   const older = (await layerOf(run.page, entry.meta.id)).annotations.marginNotes[0]
   // Fresh writing just left of the first printed line.
   await penStroke(run.page, 0, writing(55, 96, 35))
@@ -475,7 +484,7 @@ test('a note menu near the right edge stays fully in view', async () => {
   await run.page.waitForTimeout(400)
   await penStroke(run.page, 0, writing(560, 360, 40))
   await expect.poll(async () => (await layerOf(run.page, entry.meta.id)).annotations.marginNotes.length, { timeout: 10000 }).toBe(1)
-  await run.page.waitForTimeout(1200)
+  await pastFreshNote(run.page)
   const [x, y, w, h] = (await layerOf(run.page, entry.meta.id)).annotations.marginNotes[0].box
   await penStroke(run.page, 0, [[x + w / 2, y + h / 2], [x + w / 2 + 0.3, y + h / 2]], 'pen', 0)
   await expect(run.page.getByTestId('note-menu')).toBeVisible()
@@ -598,7 +607,7 @@ test('a note is deleted with the Delete key without asking, and Undo brings it b
   const entry = await openSample(run)
   await penStroke(run.page, 0, writing(-140, 400))
   await expect.poll(async () => (await layerOf(run.page, entry.meta.id)).annotations.marginNotes.length, { timeout: 10000 }).toBe(1)
-  await run.page.waitForTimeout(1200)
+  await pastFreshNote(run.page)
   const [x, y, w, h] = (await layerOf(run.page, entry.meta.id)).annotations.marginNotes[0].box
   await penStroke(run.page, 0, [[x + w / 2, y + h / 2], [x + w / 2 + 0.3, y + h / 2]], 'pen', 0)
   await run.page.keyboard.press('Delete')
@@ -919,25 +928,32 @@ test('library and map shortcuts: / focuses search, Enter opens, S and Esc for Se
   await expect(p.getByTestId('map-select-mode')).not.toHaveClass(/on/)
 })
 
-test('the usage log is off at first, and while on records keys, clicks and pen actions with times, but never typed text', async () => {
+test('the usage log is on at first and records keys, clicks and pen actions with times, but never typed text; a dev build can switch it off only after confirming', async () => {
   const entry = await openSample(run)
   const p = run.page
   const logDir = await p.evaluate(() => window.api.usageLogFolder())
   const readLog = async () => {
-    const files = await fs.readdir(logDir).catch(() => [] as string[])
+    // The performance log (perf-*.jsonl) shares the folder.
+    const files = (await fs.readdir(logDir).catch(() => [] as string[])).filter((f) => f.startsWith('usage-'))
     const lines: Record<string, unknown>[] = []
     for (const f of files) {
       for (const l of (await fs.readFile(join(logDir, f), 'utf8')).split('\n')) if (l.trim()) lines.push(JSON.parse(l))
     }
     return lines
   }
-  await expect(p.getByTestId('log-toggle')).toHaveText('Log off')
-  await p.keyboard.press('r')
-  await p.waitForTimeout(1300)
-  expect(await readLog()).toHaveLength(0)
+  // The switch's label once the choice has been saved (saving is asynchronous).
+  const toggle = async (confirm: boolean, expected: string) => {
+    await p.getByTestId('nav-settings').click()
+    await p.getByTestId('log-toggle').click()
+    await p.getByTestId(confirm ? 'confirm-ok' : 'confirm-cancel').click()
+    await expect(p.getByTestId('log-toggle')).toHaveText(expected)
+    await p.getByRole('button', { name: 'Cancel', exact: true }).last().click()
+  }
+  // No switch on the rail: it is in Settings, and a dev build is needed to see it at all.
+  await expect(p.locator('nav').getByTestId('log-toggle')).toHaveCount(0)
+  // A stray tap on the switch changes nothing without confirming.
+  await toggle(false, 'Turn the usage log off')
 
-  await p.getByTestId('log-toggle').click()
-  await expect(p.getByTestId('log-toggle')).toHaveText('Logging')
   await p.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
   await p.keyboard.press('p')
   await penStroke(p, 0, writing(-140, 400))
@@ -949,13 +965,14 @@ test('the usage log is off at first, and while on records keys, clicks and pen a
 
   const log = await readLog()
   const types = log.map((e) => e.type)
-  expect(types[0]).toBe('log.on')
+  expect(types).toContain('log.on')
   expect(types).toContain('stroke')
   expect(types).toContain('note.create')
   expect(types).toContain('typing')
   expect(log.some((e) => e.type === 'key' && e.key === 'P')).toBe(true)
   expect(log.some((e) => e.type === 'key' && e.key === 'Ctrl+F')).toBe(true)
-  expect(log.some((e) => e.type === 'click' && e.target === 'log-toggle')).toBe(false)
+  // The log is on from the start, so the stray tap on its own switch is recorded as a click.
+  expect(log.some((e) => e.type === 'click' && e.target === 'log-toggle')).toBe(true)
   expect(JSON.stringify(log)).not.toContain('secret')
   for (const e of log) {
     expect(typeof e.ms).toBe('number')
@@ -964,8 +981,7 @@ test('the usage log is off at first, and while on records keys, clicks and pen a
   const seqs = log.map((e) => e.seq as number)
   expect(seqs).toEqual([...seqs].sort((a, b) => a - b))
 
-  await p.getByTestId('log-toggle').click()
-  await expect(p.getByTestId('log-toggle')).toHaveText('Log off')
+  await toggle(true, 'Turn the usage log on')
   await p.waitForTimeout(300)
   const count = (await readLog()).length
   expect((await readLog()).at(-1)?.type).toBe('log.off')
@@ -1002,7 +1018,7 @@ test('a note linked to its page or to the whole paper shows a tag in the page co
   const p = run.page
   await penStroke(p, 0, writing(-140, 500))
   await expect.poll(async () => (await layerOf(p, entry.meta.id)).annotations.marginNotes.length, { timeout: 10000 }).toBe(1)
-  await p.waitForTimeout(1200)
+  await pastFreshNote(p)
   const [x, y, w, h] = (await layerOf(p, entry.meta.id)).annotations.marginNotes[0].box
   await penStroke(p, 0, [[x + w / 2, y + h / 2], [x + w / 2 + 0.3, y + h / 2]], 'pen', 0)
   await p.getByText('This page').click()
@@ -1094,6 +1110,7 @@ test('a moved note in the middle of others is drawn where it was dropped, not le
     await run.page.waitForTimeout(1500)
   }
   await expect.poll(async () => (await layerOf(run.page, entry.meta.id)).annotations.marginNotes.length, { timeout: 10000 }).toBe(3)
+  await pastFreshNote(run.page)
   const middle = (await layerOf(run.page, entry.meta.id)).annotations.marginNotes.find((n) => n.box[1] > 380 && n.box[1] < 420)!
   const [x, y, w, h] = middle.box
   // Dark ink pixels on the ink canvas inside a box given in page units.
@@ -1215,6 +1232,32 @@ test('side notes: links to a handwritten note and a page jump there; web links o
   await expect(p.getByTestId('menu-preview')).toHaveText('Preview this reference')
   await expect(p.getByTestId('menu-add-to-map')).toHaveText('Add to map as a suggestion')
   await expect(p.getByTestId('menu-go-to-link')).toHaveText('Go to link')
+})
+
+test('a table in a side note keeps short columns wide enough for whole words', async () => {
+  const entry = await openSample(run)
+  const p = run.page
+  const side = await p.evaluate((id) => window.api.createSideNote(id, { title: 'Table' }), entry.meta.id)
+  const long = 'Always putting the right option in position B makes models follow the cue, and the chain of thought never mentions it. '.repeat(3)
+  const body = `| Failure | Example | Desiderata broken |\n|---|---|---|\n| **Bias-driven rationalisation** | ${long} | dependence, relevance, completeness |\n`
+  await p.evaluate(([n, b]) => window.api.saveSideNote({ ...(n as object), body: b } as never), [side, body] as const)
+  await p.getByTestId('tab-note').filter({ hasText: 'Table' }).click()
+  const cells = p.locator('.markdown th, .markdown td')
+  await expect(cells.first()).toBeVisible()
+  // A cell is never narrower than its longest word, so no word is split across lines.
+  const squeezed = await cells.evaluateAll((els) => els.filter((el) => el.scrollWidth > el.clientWidth + 1).map((el) => el.textContent))
+  expect(squeezed).toEqual([])
+  const widths = await cells.evaluateAll((els) => els.slice(0, 3).map((el) => el.getBoundingClientRect().width))
+  const word = await p.evaluate(() => {
+    const s = document.createElement('span')
+    s.textContent = 'completeness'
+    s.style.whiteSpace = 'nowrap'
+    document.querySelector('.markdown td')!.appendChild(s)
+    const w = s.getBoundingClientRect().width
+    s.remove()
+    return w
+  })
+  expect(widths[2]).toBeGreaterThanOrEqual(word)
 })
 
 test('a quick finger swipe keeps the page moving and slowing, a slow one does not, and a touch stops it', async () => {
@@ -1362,15 +1405,17 @@ test('in a mark that is mostly other text, a tap on its link opens the link menu
   await expect(p.getByTestId('target-link-actions')).toHaveCount(0)
 })
 
-test('three pen sizes: a stroke keeps the size chosen, and the broad pen is the old one', async () => {
+test('four pen sizes: a stroke keeps the size chosen, and the broad pen is the old one', async () => {
   const entry = await openSample(run)
-  await expect(run.page.getByTestId('pen-size-2')).toHaveClass(/on/)
+  await expect(run.page.getByTestId('pen-size-3')).toHaveClass(/on/)
   await run.page.getByTestId('pen-size-0').click()
   await penStroke(run.page, 0, writing(-140, 300))
-  await run.page.getByTestId('pen-size-2').click()
+  await run.page.getByTestId('pen-size-1').click()
+  await penStroke(run.page, 0, writing(-140, 400))
+  await run.page.getByTestId('pen-size-3').click()
   await penStroke(run.page, 0, writing(-140, 500))
   await expect.poll(async () => (await layerOf(run.page, entry.meta.id)).ink.strokes.map((s) => s.width), { timeout: 5000 })
-    .toEqual([0.55, 1.1])
+    .toEqual([0.33, 0.55, 1.1])
 })
 
 test('Lock scrollbar hides the bar but the pages still scroll', async () => {
@@ -1401,7 +1446,7 @@ test('a tapped note is resized by dragging a corner, the opposite corner staying
   await expect.poll(async () => (await layerOf(run.page, entry.meta.id)).annotations.marginNotes.length, { timeout: 10000 }).toBe(1)
   // Wait until the note has been read, so its text cannot change during the resize.
   await expect.poll(async () => !!(await layerOf(run.page, entry.meta.id)).annotations.marginNotes[0].engine, { timeout: 15000 }).toBe(true)
-  await run.page.waitForTimeout(600)
+  await pastFreshNote(run.page)
   const before = (await layerOf(run.page, entry.meta.id)).annotations.marginNotes[0]
   await penStroke(run.page, 0, [[-120, 405], [-120.2, 405]], 'pen', 0)
   await expect(run.page.getByTestId('note-handle-nw')).toBeVisible()
@@ -1445,7 +1490,11 @@ test('at 600% the ink and the page on screen are drawn sharp', async () => {
     const r = el.getBoundingClientRect()
     for (let i = 0; i < 30; i++) el.dispatchEvent(new WheelEvent('wheel', { deltaY: -100, ctrlKey: true, clientX: r.left + 100, clientY: r.top + 100, bubbles: true, cancelable: true }))
   })
-  await expect.poll(() => run.page.evaluate(() => Number((document.querySelector('[data-page="0"]') as HTMLElement).dataset.zoom)), { timeout: 5000 }).toBeCloseTo(6, 1)
+  // Zoom stops at 1200%; five steps out (each 1.15) come back to 597%.
+  const pageZoom = () => run.page.evaluate(() => Number((document.querySelector('[data-page="0"]') as HTMLElement).dataset.zoom))
+  await expect.poll(pageZoom, { timeout: 5000 }).toBeCloseTo(12, 1)
+  for (let i = 0; i < 5; i++) await run.page.keyboard.press('Control+-')
+  await expect.poll(pageZoom, { timeout: 5000 }).toBeCloseTo(6, 1)
   const detail = run.page.getByTestId('ink-detail-0')
   await expect(detail).toBeVisible({ timeout: 5000 })
   const sharp = await detail.evaluate((c) => {
@@ -1512,7 +1561,7 @@ test('zoomed out, a tap on the grey around the pages closes a selected note', as
   const entry = await openSample(run)
   await penStroke(run.page, 0, writing(-140, 400))
   await expect.poll(async () => (await layerOf(run.page, entry.meta.id)).annotations.marginNotes.length, { timeout: 10000 }).toBe(1)
-  await run.page.waitForTimeout(1200)
+  await pastFreshNote(run.page)
   await penStroke(run.page, 0, [[-128, 405], [-128.2, 405]], 'pen', 0)
   await expect(run.page.getByTestId('note-menu')).toBeVisible()
   for (let i = 0; i < 6; i++) await run.page.keyboard.press('Control+-')

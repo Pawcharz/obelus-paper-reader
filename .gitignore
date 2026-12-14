@@ -7,3 +7,11 @@ playwright-report/
 demo/
 src/renderer/public/pdfjs/
 *.log
+src/mobile/public/pdfjs/
+
+# Google sign-in client id for the Android app (docs/android.md)
+android/google-signin.properties
+
+# The key that signs release APKs, and its passwords (docs/android.md, "Releasing").
+android/keystore.properties
+*.jks

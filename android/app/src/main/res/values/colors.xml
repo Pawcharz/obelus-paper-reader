@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The dark bar colour of the shared palette (chrome in src/shared/theme.css). -->
+    <color name="obelusChrome">#2C2A26</color>
+</resources>

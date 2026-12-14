@@ -145,8 +145,46 @@ describe('answers in the library folder', () => {
   })
 })
 
+describe('note text fixes in the library folder', () => {
+  let root = ''
+  let store: PaperStore
+  let dir = ''
+  beforeEach(async () => {
+    root = await fs.mkdtemp(join(tmpdir(), 'fixes-'))
+    store = new PaperStore(root)
+    await store.ensure('Test', 'ws')
+    const entry = await store.add({ meta: { id: 'local:abc', title: 'A paper', authors: [], year: 2020, venue: '', arxiv: '', doi: '', url: '' } })
+    dir = join(entry.folder, 'people', 'me', 'fixes')
+    await fs.mkdir(dir, { recursive: true })
+  })
+  afterEach(async () => { await fs.rm(root, { recursive: true, force: true }) })
+
+  it('reads the note id and the whole body, lines and maths kept', async () => {
+    await fs.writeFile(join(dir, 'm_1.md'), '---\nabout: note:m_1\n---\n\nPolicy network $q_\\phi(a_t | s_t)$\nsecond line\n\n')
+    await fs.writeFile(join(dir, 'bad.md'), '---\nabout: mark:t_1\n---\nnot a note')
+    await fs.writeFile(join(dir, 'empty.md'), '---\nabout: note:m_2\n---\n  \n')
+    await fs.writeFile(join(dir, 'x.txt'), 'ignored')
+    expect(await store.listNoteFixes('local:abc', 'me')).toEqual([
+      { path: join(dir, 'm_1.md'), noteId: 'm_1', text: 'Policy network $q_\\phi(a_t | s_t)$\nsecond line' }
+    ])
+    expect(await store.listNoteFixes('local:abc', 'someone-else')).toEqual([])
+  })
+
+  it('deletes only a fix file inside the library', async () => {
+    const ok = join(dir, 'm_1.md')
+    await fs.writeFile(ok, '---\nabout: note:m_1\n---\nx')
+    await expect(store.removeNoteFix(join(dir, '..', 'annotations.json'))).rejects.toThrow()
+    await expect(store.removeNoteFix(join(tmpdir(), 'people', 'me', 'fixes', 'x.md'))).rejects.toThrow()
+    await store.removeNoteFix(ok)
+    expect(await store.listNoteFixes('local:abc', 'me')).toEqual([])
+  })
+})
+
 describe('the agent guide', () => {
   it('says where answers go and how to attach them', () => {
     for (const part of ['people/<author-id>/answers/', 'about: note:<', 'about: mark:<']) expect(AGENT_GUIDE).toContain(part)
+  })
+  it('says how to correct a note text without touching annotations.json', () => {
+    for (const part of ['people/<author-id>/fixes/', 'about: note:m_abc123', 'safe while the app is open']) expect(AGENT_GUIDE).toContain(part)
   })
 })

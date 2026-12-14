@@ -158,3 +158,29 @@ export function adjustRegion(r: Rect, how: 'move' | 'nw' | 'ne' | 'sw' | 'se', d
   if (how === 'sw' || how === 'se') y1 = Math.max(Math.min(height, y1 + dy), y0 + MIN)
   return [x0, y0, x1 - x0, y1 - y0]
 }
+
+/**
+ * Where the dashed line between a margin note and its mark starts and ends. The mark end is the
+ * left or right end of one of the mark's lines, whichever is nearest the note, so the line leaves
+ * the marked text sideways instead of from the middle of a line; the note end is the point of the
+ * note's box nearest to it, so the line never runs back across the note's own ink.
+ */
+export function linkEnds(note: Rect, rects: Rect[]): [number, number, number, number] | null {
+  if (rects.length === 0) return null
+  const [nx, ny, nw, nh] = note
+  const clamp = (v: number, lo: number, hi: number): number => Math.min(Math.max(v, lo), hi)
+  const toNote = (x: number, y: number): number => Math.hypot(x - clamp(x, nx, nx + nw), y - clamp(y, ny, ny + nh))
+  let best: [number, number] | null = null
+  let bestDist = Infinity
+  for (const r of rects) {
+    const y = r[1] + r[3] / 2
+    for (const x of [r[0], r[0] + r[2]]) {
+      const d = toNote(x, y)
+      // Of lines equally near, the one level with the middle of the note.
+      const key = d + Math.abs(y - (ny + nh / 2)) * 1e-3
+      if (key < bestDist) { bestDist = key; best = [x, y] }
+    }
+  }
+  const [x2, y2] = best!
+  return [clamp(x2, nx, nx + nw), clamp(y2, ny, ny + nh), x2, y2]
+}

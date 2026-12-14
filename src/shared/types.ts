@@ -137,7 +137,20 @@ export interface Layer {
   ink: InkFile
 }
 
-export type ReadStatus = 'unread' | 'reading' | 'read'
+/** Skimmed is a light pass (abstract, figures, method overview); read means read in full or studied. */
+export type ReadStatus = 'unread' | 'reading' | 'skimmed' | 'read'
+
+/** Statuses that mean you are done with a paper; read_on holds the day you finished it. */
+export const isFinished = (status: ReadStatus): boolean => status === 'read' || status === 'skimmed'
+
+/**
+ * The finished date to save with a new status: kept when the status stays the same, today when
+ * it becomes read or skimmed (skimmed and later read is dated by the reading), empty otherwise.
+ */
+export function finishedOn(meta: { status: ReadStatus; read_on: string }, status: ReadStatus): string {
+  if (!isFinished(status)) return ''
+  return meta.status === status && meta.read_on ? meta.read_on : new Date().toISOString().slice(0, 10)
+}
 
 export interface PaperMeta {
   id: string
@@ -157,6 +170,11 @@ export interface PaperMeta {
   short_name?: string
   /** File name, in the paper's folder, of the HTML report its PDF was made from. */
   original?: string
+  /**
+   * Work only the computer can do, left by the phone: 'report-pdf' when an HTML report was added
+   * there and still needs its PDF (shared/addPaper.ts). Cleared once done.
+   */
+  todo?: string[]
 }
 
 /** How a paper is named on screen: its short name if it has one, else its title. */
@@ -218,6 +236,12 @@ export interface Account {
   picture?: string
   /** ISO time of the sign-in. */
   signedInAt: string
+}
+
+/** Who an account identity is, from `people/<authorId>.json` at the top of a library. */
+export interface IdentityInfo {
+  name: string
+  email: string
 }
 
 /** A folder of notes under `people/` in a library, and how much it holds. */

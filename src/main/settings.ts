@@ -29,7 +29,8 @@ export function defaultSettings(): AppSettings {
     cacheMaxBytes: DEFAULT_CACHE_MAX_BYTES,
     marginWidth: DEFAULT_MARGIN_WIDTH,
     marginShare: 1,
-    usageLog: false,
+    // On by default; only development builds can switch it off (src/shared/build.ts).
+    usageLog: true,
     inputMode: 'pen',
     mathLayout: 'wrap'
   }

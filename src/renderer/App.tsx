@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { AppSettings, PaperEntry, PreviewItem, paperLabel } from '../shared/types'
 import { Reader, ReaderSource } from './reader/Reader'
-import { GearIcon, KeyboardIcon, LibraryIcon, MapsIcon, ObelusLogo, PenModeIcon, PersonIcon, RecordIcon } from './icons'
+import { GearIcon, KeyboardIcon, LibraryIcon, MapsIcon, ObelusLogo, PenModeIcon, PersonIcon } from './icons'
 import { modeOf } from './mode'
 
 /** One or two letters for the account's badge in the side rail. */
@@ -15,8 +15,9 @@ import { MapView } from './map/MapView'
 import { Welcome } from './library/Welcome'
 import { SettingsDialog } from './library/SettingsDialog'
 import { AccountSection } from './library/AccountSection'
-import { ConfirmHost } from './confirm'
+import { askConfirm, ConfirmHost } from './confirm'
 import { logEvent, setUsageLogging } from './usageLog'
+import { DEV_BUILD } from '../shared/build'
 
 type DocTab = { key: string; title: string; source: ReaderSource }
 type View = { kind: 'library' } | { kind: 'map' } | { kind: 'doc'; key: string }
@@ -57,7 +58,7 @@ export function App() {
   useEffect(() => {
     void window.api.getSettings().then((s) => {
       setSettings(s)
-      setUsageLogging(!!s.usageLog)
+      setUsageLogging(!DEV_BUILD || !!s.usageLog)
     })
   }, [])
 
@@ -96,8 +97,14 @@ export function App() {
     setSettings(await window.api.updateSettings({ mode: next }))
   }, [settings])
 
+  /** Development builds only (Settings): asks first, so it is never switched by a stray tap. */
   const toggleUsageLog = useCallback(async () => {
+    if (!DEV_BUILD) return
     const on = !settings?.usageLog
+    const ok = await askConfirm(on
+      ? { title: 'Turn the usage log on?', body: 'Every action is written with its time to a file per day on this computer, kept 180 days.', action: 'Turn on' }
+      : { title: 'Turn the usage log off?', body: 'Nothing you do is recorded until it is turned on again, so problems from this time cannot be looked into later.', action: 'Turn off' })
+    if (!ok) return
     // Switching on writes the first line only after the setting is saved; switching off writes the last line first.
     if (!on) setUsageLogging(false)
     const next = await window.api.updateSettings({ usageLog: on })
@@ -439,16 +446,6 @@ export function App() {
         >
           {mode === 'pc' ? <KeyboardIcon /> : <PenModeIcon />}<span className="rail-label">{mode === 'pc' ? 'PC mode' : 'Pen mode'}</span>
         </button>
-        <button
-          data-testid="log-toggle"
-          className={settings.usageLog ? 'rail-btn log-toggle on' : 'rail-btn log-toggle'}
-          title={settings.usageLog
-            ? 'Usage log is on: every action is written with its time, to study real use. Press to stop.'
-            : 'Usage log is off. Turn it on while reading for real (not while testing), to record which actions you use and in what order.'}
-          onClick={() => void toggleUsageLog()}
-        >
-          <RecordIcon on={settings.usageLog} /><span className="rail-label">{settings.usageLog ? 'Logging' : 'Log off'}</span>
-        </button>
         <button className="rail-btn" data-testid="nav-settings" title="Settings" onClick={() => setShowSettings(true)}>
           <GearIcon /><span className="rail-label">Settings</span>
         </button>
@@ -503,7 +500,8 @@ export function App() {
 
       {showSettings && (
         <SettingsDialog settings={settings} onClose={() => setShowSettings(false)} onSaved={setSettings}
-          onSwitchWorkspace={(id) => void switchWorkspace(id)} onAddWorkspace={() => void addWorkspace()} />
+          onSwitchWorkspace={(id) => void switchWorkspace(id)} onAddWorkspace={() => void addWorkspace()}
+          onToggleUsageLog={DEV_BUILD ? () => void toggleUsageLog() : undefined} />
       )}
       {showAccount && (
         <>

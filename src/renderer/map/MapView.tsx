@@ -9,6 +9,7 @@ import { MapGroup, PaperEntry, ReadingMap } from '../../shared/types'
 import { acceptEdge, addEdge, addNode, groupItems, moveToGroup, nodeLabel, papersInGroup, removeEdge, removeNode, ungroup } from '../../shared/mapLogic'
 import { absoluteBoxes, applyPositions, GROUP_COLLAPSED_H, groupNodeId, LaidNode, LayoutEdge, NODE_H, NODE_W, toElk, visibleGraph } from '../../shared/mapLayout'
 import { newId } from '../../shared/ids'
+import { waitsForReportPdf } from '../../shared/addPaper'
 import { pinchView, Point, View } from '../../shared/pinch'
 import { askConfirm } from '../confirm'
 import { isTyping, mod, plain, TRASH } from '../keys'
@@ -47,7 +48,9 @@ function PaperNode({ data }: NodeProps<Node<PaperData>>) {
   // With a short name, it is shown large and the submitted title small beneath it.
   const named = !!data.fullTitle && data.fullTitle !== data.title
   const marker =
-    data.status === 'read' ? (data.readOn ? `Read on ${data.readOn}` : 'Read') : data.status === 'reading' ? 'Reading' : data.stub ? 'No PDF yet' : 'Unread'
+    data.status === 'read' ? (data.readOn ? `Read on ${data.readOn}` : 'Read')
+      : data.status === 'skimmed' ? (data.readOn ? `Skimmed on ${data.readOn}` : 'Skimmed')
+      : data.status === 'reading' ? 'Reading' : data.stub ? 'No PDF yet' : 'Unread'
   return (
     <div
       className={`paper-node status-${data.status} ${data.stub ? 'stub' : ''}`}
@@ -182,6 +185,8 @@ function MapInner({ onOpen, notify, onBusy }: Props) {
   const [busy, setBusy] = useState(false)
   const [layoutCount, setLayoutCount] = useState(-1)
   const shownMapId = useRef('')
+  /** The paper an arrow is being drawn from: the one whose dot the drag started on. */
+  const connectFrom = useRef<string | null>(null)
   const focusGroup = useRef<{ id: string; opening: boolean } | null>(null)
   const flowBox = useRef<HTMLDivElement>(null)
   const flow = useRef<ReactFlowInstance | null>(null)
@@ -512,7 +517,9 @@ function MapInner({ onOpen, notify, onBusy }: Props) {
     setBusy(true)
     const title = entry?.meta.title ?? map.nodes.find((n) => n.paperId === id)?.title ?? id
     const done = onBusy(`Downloading ${title}`)
-    let result = await (entry
+    let result = await (entry && waitsForReportPdf(entry.meta)
+      ? window.api.makeReportPdf(id)
+      : entry
       ? window.api.fetchPdfForStub(id)
       : window.api.addPaperById(id.replace(/^doi:/, ''))
     ).finally(done)
@@ -624,7 +631,12 @@ function MapInner({ onOpen, notify, onBusy }: Props) {
 
   function onConnect(c: Connection): void {
     if (!map || !c.source || !c.target || c.source.startsWith('group:') || c.target.startsWith('group:')) return
-    const r = addEdge(map, { from: c.source, to: c.target, status: 'confirmed' })
+    // React Flow names the box with the bottom dot the source, so a drag started on a top dot
+    // would come out backwards; the arrow always points away from where the drag started.
+    const reversed = connectFrom.current === c.target
+    connectFrom.current = null
+    const [from, to] = reversed ? [c.target, c.source] : [c.source, c.target]
+    const r = addEdge(map, { from, to, status: 'confirmed' })
     logEvent('map.arrow', { ok: r.ok, via: pointerVia() })
     if (r.ok) void commit(r.map)
     else notify(r.reason)
@@ -822,6 +834,7 @@ function MapInner({ onOpen, notify, onBusy }: Props) {
               panOnDrag={selecting ? [1, 2] : true}
               selectionMode={SelectionMode.Full}
               multiSelectionKeyCode={['Control', 'Meta', 'Shift']}
+              onConnectStart={(_, p) => { connectFrom.current = p.nodeId ?? null }}
               onConnect={onConnect}
               onEdgesDelete={onEdgesDelete}
               onEdgesChange={(changes) =>

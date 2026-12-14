@@ -131,11 +131,11 @@ export class VlmEngine implements RecognitionEngine {
   async readImage(image: string, keepLines = false, ask?: { prompt: string; maxTokens?: number }): Promise<VlmReading> {
     const started = Date.now()
     try {
-      return await this.server.use(async (base) => {
+      return await this.server.use(async (base, signal) => {
         const res = await fetch(`${base}/v1/chat/completions`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+          signal: AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
           body: JSON.stringify({
             messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: image } }, { type: 'text', text: ask?.prompt ?? this.o.prompt }] }],
             temperature: 0, max_tokens: ask?.maxTokens ?? 256, chat_template_kwargs: { enable_thinking: false }
@@ -166,6 +166,11 @@ export class VlmEngine implements RecognitionEngine {
     const text = out.join('\n')
     // One candidate list per whitespace-separated token, as the other engines give per word.
     return { ok: true, text, candidates: text.split(/\s+/).filter(Boolean).map((w) => [w]), engine }
+  }
+
+  /** Whether the model is in memory now, so a request needs no loading. */
+  loaded(): boolean {
+    return this.server.loaded()
   }
 
   dispose(): void {

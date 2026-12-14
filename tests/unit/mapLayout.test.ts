@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import ELK from 'elkjs/lib/elk.bundled.js'
-import { groupNodeId, toElk, visibleGraph } from '../../src/shared/mapLayout'
+import { dropBox, groupNodeId, toElk, visibleGraph } from '../../src/shared/mapLayout'
 import { ReadingMap } from '../../src/shared/types'
 
 const map: ReadingMap = {
@@ -133,5 +133,38 @@ describe('papers moved by hand', () => {
     expect(boxes.get('a')).toMatchObject({ x: -50, y: 10 })
     expect(boxes.get('b')).toMatchObject({ x: 600, y: 400 })
     expect(boxes.get('group:g')).toMatchObject({ x: 600 - GROUP_PAD.left, y: 400 - GROUP_PAD.top })
+  })
+})
+
+describe('dropBox (moving boxes by hand, on the phone)', () => {
+  const boxes = new Map([
+    ['a', { x: 0, y: 0, width: 220, height: 66, leaf: true }],
+    ['group:g', { x: 300, y: 0, width: 268, height: 250, leaf: false }],
+    ['b', { x: 324, y: 44, width: 220, height: 66, leaf: true }],
+    ['c', { x: 324, y: 150, width: 220, height: 66, leaf: true }],
+    ['d', { x: 0, y: 400, width: 220, height: 66, leaf: true }]
+  ])
+
+  it('keeps a moved paper where it was put', () => {
+    const m = dropBox(map, boxes, 'd', 10, 20)
+    expect(m.positions).toEqual({ d: { x: 10, y: 420 } })
+    expect(m.nodes.find((n) => n.paperId === 'd')?.group).toBeUndefined()
+  })
+
+  it('a paper dropped inside a group joins it, and leaves it when dropped outside', () => {
+    const joined = dropBox(map, boxes, 'a', 330, 60)
+    expect(joined.nodes.find((n) => n.paperId === 'a')?.group).toBe('g')
+    const left = dropBox(map, boxes, 'b', -324, 300)
+    expect(left.nodes.find((n) => n.paperId === 'b')?.group).toBeUndefined()
+  })
+
+  it('an open group takes what it holds along', () => {
+    const m = dropBox(map, boxes, 'group:g', 0, 100)
+    expect(m.positions).toEqual({ b: { x: 324, y: 144 }, c: { x: 324, y: 250 } })
+    expect(m.groups[0].parent).toBeUndefined()
+  })
+
+  it('a tap without moving changes nothing', () => {
+    expect(dropBox(map, boxes, 'a', 0, 0)).toBe(map)
   })
 })

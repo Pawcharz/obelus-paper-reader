@@ -1,5 +1,5 @@
-import { ResolveOutcome, ResolvedPaper } from '../../shared/types'
-import { findArxivId, findDoi, stripArxivVersion } from '../../shared/ids'
+import { ResolveOutcome, ResolvedPaper } from '../types'
+import { findArxivId, findDoi, stripArxivVersion } from '../ids'
 import { guessTitle, titleSimilarity } from './refText'
 
 const USER_AGENT = 'PaperReader/0.1 (desktop app)'

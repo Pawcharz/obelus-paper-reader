@@ -1,13 +1,13 @@
-import { paperLabel, type PaperEntry } from './types'
+import { isFinished, paperLabel, type PaperEntry } from './types'
 
 export type SortKey = 'status' | 'name' | 'title' | 'authors' | 'year' | 'added'
 
-/** Papers you are reading come first, then those you have read, then the rest. */
-const STATUS_RANK: Record<string, number> = { reading: 0, read: 1, unread: 2 }
+/** Papers you are reading come first, then those you have read, then skimmed, then the rest. */
+const STATUS_RANK: Record<string, number> = { reading: 0, read: 1, skimmed: 2, unread: 3 }
 
 /**
- * Orders the library. By status, each status is newest first: read papers by when they were
- * finished, the others by when they were added. Other columns sort plainly, ties by title.
+ * Orders the library. By status, each status is newest first: read and skimmed papers by when
+ * they were finished, the others by when they were added. Other columns sort plainly, ties by title.
  * Descending reverses the whole order.
  */
 export function sortPapers(papers: PaperEntry[], key: SortKey, descending = false): PaperEntry[] {
@@ -16,9 +16,9 @@ export function sortPapers(papers: PaperEntry[], key: SortKey, descending = fals
   const compare = (a: PaperEntry, b: PaperEntry): number => {
     switch (key) {
       case 'status': {
-        const r = (STATUS_RANK[a.meta.status] ?? 3) - (STATUS_RANK[b.meta.status] ?? 3)
+        const r = (STATUS_RANK[a.meta.status] ?? 4) - (STATUS_RANK[b.meta.status] ?? 4)
         if (r) return r
-        if (a.meta.status === 'read') return newest(a.meta.read_on, b.meta.read_on) || newest(a.meta.added, b.meta.added) || byTitle(a, b)
+        if (isFinished(a.meta.status)) return newest(a.meta.read_on, b.meta.read_on) || newest(a.meta.added, b.meta.added) || byTitle(a, b)
         return newest(a.meta.added, b.meta.added) || byTitle(a, b)
       }
       case 'title': return byTitle(a, b)

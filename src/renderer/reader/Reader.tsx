@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { InkPoint, MarginNote, MathSegment, NotePiece, NoteReading, RecognizedWord, PaperEntry, PreviewItem, Rect, SCHEMA_VERSION, Stroke, Target, isTyped, paperLabel, type AppMode, type InputMode, type MathLayout, type TypedNoteSize, type ModelPackId } from '../../shared/types'
+import { InkPoint, MarginNote, MathSegment, NotePiece, NoteReading, RecognizedWord, PaperEntry, PreviewItem, Rect, SCHEMA_VERSION, Stroke, Target, finishedOn, isTyped, paperLabel, type AppMode, type InputMode, type MathLayout, type TypedNoteSize, type ModelPackId } from '../../shared/types'
 import { estimateNoteHeight, fitWithNotes, placeNote, tidyMargin, typedFontSize, TYPED_MAX_WIDTH, TYPED_SIZE_FACTOR } from '../../shared/typedNotes'
 import { wordsIn } from '../../shared/words'
 import { findArxivId, findDoi, newId } from '../../shared/ids'
 import {
-  boxToRect, canExtendTarget, classifyPenTouch, classifyStroke, deleteInk, joinMovedNote, moveInk, scaleInk, strokesInLasso, clusterBox, clusterStrokes, extendTarget, fixTrailingMarks, notesToJoin, splitLines,
-  isTap, isEquationCircle, readableQuote, looksLikeDrawing, makeEquationTarget, makeTextTarget, pointInRect, recentStrokesNear, strokeNear, targetAt, targetLabel, toRecognitionLines
+  atWritingFront, boxToRect, canExtendTarget, classifyPenTouch, classifyStroke, deleteInk, joinMovedNote, moveInk, scaleInk, strokesInLasso, clusterBox, clusterStrokes, extendTarget, fixTrailingMarks, notesToJoin, splitLines,
+  isTap, isEquationCircle, readableQuote, looksLikeDrawing, makeEquationTarget, makeTextTarget, pointInRect, recentStrokesNear, strokeNearPath, targetAt, targetLabel, toRecognitionLines, unclaimedHandwriting
 } from '../../shared/inkLogic'
 import { applyWordFixes, bareWord, doubtfulWords } from '../../shared/wordCheck'
 import { boundsOf, fitZoom, focusBox } from '../../shared/focus'
@@ -18,7 +18,11 @@ import { useLayer } from './useLayer'
 import { isTyping, mod, plain } from '../keys'
 import { MathText, shortenMath } from '../MathText'
 import { logEvent, pointerVia } from '../usageLog'
-import { INK_COLOR, INK_WIDTH, LivePoint, PageController, PageView, Tool } from './PageView'
+import { noteInteraction } from '../interaction'
+import { LatencyMeter } from './latency'
+import { resnapMarks } from '../../shared/markSnap'
+import { perfActivity, perfSection } from '../perf'
+import { ERASER_PIXELS, INK_COLOR, INK_WIDTH, LivePoint, PageController, PageView, Tool } from './PageView'
 import { RightPane } from './RightPane'
 import { AnswerList, useAnswers } from './Answers'
 import type { LinkProps } from './noteLinks'
@@ -43,15 +47,33 @@ const RAIL_BREAK_PX = 90
 const RECOGNIZE_DELAY_MS = 800
 /** A tap this soon after writing right next to it is punctuation. Later taps select. */
 const PUNCTUATION_MS = 1000
+/**
+ * A tap on the note written into this recently is punctuation for it too. Deliberate selections in
+ * the 4 Dec log (to link the note) came 8 s and more after writing; accidental ones 1.6-4 s.
+ */
+const FRESH_NOTE_MS = 5000
+/** Maths spans whose readings are kept, so a note read again sends only new or changed spans. */
+const MATH_CACHE_SPANS = 300
+type MathInkReading = { segments: MathSegment[]; lines: number; quickMs: number; first: string; check: string }
 /** A stroke this soon after writing right next to it belongs to that writing, even over printed text. */
 const CONTINUE_WRITING_MS = 4000
 /** Rewriting a just-erased note this soon still links it to the mark the erased one had. */
 const RELINK_AFTER_ERASE_MS = 60_000
+/** How long a note must be left alone before the maths model reads it, and before the word check. */
+const MATH_SETTLE_MS = 1200
+const WORD_CHECK_SETTLE_MS = 2500
+
+/** Waits ms; false when the note was read again meanwhile (the newer reading takes over). */
+async function settled(ms: number, stale: () => boolean): Promise<boolean> {
+  await new Promise((r) => setTimeout(r, ms))
+  return !stale()
+}
 const PAGE_GAP = 14
 /** Lowest zoom: low enough that a page with 100% margins fits a narrow window. */
 const MIN_ZOOM = 0.25
-/** Far enough in to write small; the page on screen is redrawn sharp at any zoom. */
-const MAX_ZOOM = 6
+/** Far enough in to write small beside an equation; the page on screen is redrawn sharp at any zoom
+ * (only the part on screen is drawn at full size). Was 6 until 6 Dec: writing small there was cramped. */
+const MAX_ZOOM = 12
 /** Following a link zooms to fit what it points at, but never further out or in than this. */
 const LINK_MIN_ZOOM = 0.8
 const LINK_MAX_ZOOM = 2
@@ -63,10 +85,13 @@ const TAP_MAX_PIXELS = 9
 const TAP_MAX_MS = 400
 const SETTLE_ZOOM_MS = 220
 const SHOW_TEXT_KEY = 'paper-reader.show-text'
+/** The pen's name; an old stored number counted from Fine (before Extra fine was added, 6 Dec). */
 const PEN_SIZE_KEY = 'paper-reader.pen-size'
 const SCROLL_LOCK_KEY = 'paper-reader.scrollbar-locked'
-/** Pen sizes, small to large; the large one is the pen as it always was. */
+/** Pen sizes, small to large; the large one is the pen as it always was. Extra fine is for writing
+ * small at high zoom, beside equations. */
 const PEN_SIZES = [
+  { name: 'Extra fine', width: INK_WIDTH * 0.3 },
   { name: 'Fine', width: INK_WIDTH * 0.5 },
   { name: 'Medium', width: INK_WIDTH * 0.75 },
   { name: 'Broad', width: INK_WIDTH }
@@ -194,11 +219,15 @@ interface Draft {
 const PC_STRIP_KEY = 'paper-reader.pc-strip-seen'
 
 export function Reader({ source, active, marginShare, inputMode, mode, typedNoteSize, onTypedNoteSize, onSwitchMode, mathLayout, onLookUp, onAddToMap, onPreviewAdded, onEntryChanged, notify }: Props) {
+  // From the start of this render to the end of its commit, pages included (a parent's layout
+  // effects run after its children's): React's whole share of a frame, for the performance log.
+  const renderStart = performance.now()
+  useLayoutEffect(() => { perfSection('react.render', renderStart) })
   const pc = mode === 'pc'
   const entry = source.kind === 'paper' ? source.entry : null
   const paperId = entry?.meta.id ?? null
   const readOnly = source.kind === 'preview'
-  const { layer, layerRef, mutate, undo, redo, canUndo, canRedo, flush, undoDepth, collapseUndo, holdSaveRef } = useLayer(paperId)
+  const { layer, layerRef, mutate, undo, redo, canUndo, canRedo, flush, saved, undoDepth, collapseUndo, holdSaveRef } = useLayer(paperId)
   const burstDepth = useRef<number | null>(null)
   /** The note that last took the selected mark as its link. Erasing it gives the mark back, so a rewrite links too. */
   const lastLinked = useRef<{ noteId: string; targetId: string; at: number } | null>(null)
@@ -217,8 +246,11 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
   const [showText, setShowText] = useState(() => (readStored(SHOW_TEXT_KEY) === null ? mode === 'pc' : readShowText()))
   const [showLinks, setShowLinks] = useState(readShowLinks)
   const [penSize, setPenSize] = useState(() => {
-    const i = Number(readStored(PEN_SIZE_KEY) ?? PEN_SIZES.length - 1)
-    return Number.isInteger(i) && i >= 0 && i < PEN_SIZES.length ? i : PEN_SIZES.length - 1
+    const v = readStored(PEN_SIZE_KEY)
+    const byName = PEN_SIZES.findIndex((p) => p.name === v)
+    if (byName >= 0) return byName
+    const old = Number(v) + 1
+    return v !== null && Number.isInteger(old) && old >= 1 && old < PEN_SIZES.length ? old : PEN_SIZES.length - 1
   })
   const penWidthRef = useRef(PEN_SIZES[penSize].width)
   penWidthRef.current = PEN_SIZES[penSize].width
@@ -282,6 +314,8 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
   const targetMenuRef = useRef('')
   targetMenuRef.current = targetMenuId && targetMenuId === activeTargetId ? targetMenuId : ''
   const [range, setRange] = useState<[number, number]>([0, 1])
+  /** The pages actually on screen; range adds the ones prepared just off it. */
+  const [onScreen, setOnScreen] = useState<[number, number]>([0, 1])
   const pane = useSidebar('notes', 400, 260, 1000)
   const [editingDetails, setEditingDetails] = useState<DetailsForm | null>(null)
   const paneOpen = pane.open
@@ -296,6 +330,24 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
 
   const scrollRef = useRef<HTMLDivElement>(null)
   const pageData = useRef(new Map<number, PageData>())
+  /** Pages whose marks were checked against the page's words as measured now (shared/markSnap.ts). */
+  const snapped = useRef(new Set<number>())
+  const snapMarksRef = useRef<(index: number) => void>(() => undefined)
+  snapMarksRef.current = (index) => {
+    const data = pageData.current.get(index)
+    const l = layerRef.current
+    if (!data || !l || readOnly || snapped.current.has(index)) return
+    snapped.current.add(index)
+    const fixes = resnapMarks(l.annotations.targets, index, data.words)
+    if (fixes.size === 0) return
+    logEvent('marks.resnapped', { page: index, marks: fixes.size })
+    mutate((d) => {
+      for (const t of d.annotations.targets) {
+        const r = fixes.get(t.id)
+        if (r) t.rects = r
+      }
+    }, false)
+  }
   const loading = useRef(new Set<number>())
   const pending = useRef<Stroke[]>([])
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -387,6 +439,7 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
     setSizes([])
     setLoadError('')
     pageData.current = new Map()
+    snapped.current = new Set()
     loading.current = new Set()
     void (async () => {
       try {
@@ -422,9 +475,17 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
     const data = await loadPageData(d, index)
     pageData.current.set(index, data)
     loading.current.delete(index)
+    snapMarksRef.current(index)
     setDataTick((t) => t + 1)
     return data
   }, [])
+
+  // The notes file may arrive after some pages' words: those pages' marks are checked then.
+  const layerLoaded = layer !== null
+  useEffect(() => {
+    if (!layerLoaded) return
+    for (const index of pageData.current.keys()) snapMarksRef.current(index)
+  }, [layerLoaded])
 
   const offsets = useMemo(() => {
     const out: number[] = []
@@ -444,6 +505,7 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
     while (last < offsets.length - 1 && offsets[last + 1] < bottomY) last++
     // Pages off screen are only prepared ahead while they are cheap to hold.
     const buffer = zoomRef.current > 2 ? 0 : 1
+    setOnScreen((r) => (r[0] === first && r[1] === last ? r : [first, last]))
     setRange((r) => {
       const next: [number, number] = [Math.max(0, first - buffer), Math.min(sizes.length - 1, last + buffer)]
       return r[0] === next[0] && r[1] === next[1] ? r : next
@@ -498,9 +560,20 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
       for (let i = 0; i < offsets.length; i++) if (offsets[i] <= top) page = i
       rememberPosition(paperId, { page, y: (top - offsets[page]) / z, zoom: z, left: el.scrollLeft })
     }
+    // A big move in one step that nobody asked for is logged, to find what threw the view elsewhere
+    // (4 Dec: the page jumped while writing just after a pinch, and the log could not say why).
+    let lastTop = el.scrollTop
     const onScroll = () => {
       if (timer) clearTimeout(timer)
       timer = setTimeout(save, 400)
+      const dy = el.scrollTop - lastTop
+      lastTop = el.scrollTop
+      if (Math.abs(dy) > el.clientHeight * 0.6 && !pendingScroll.current) {
+        logEvent('scroll.jump', {
+          dy: Math.round(dy), zoom: Math.round(zoomRef.current * 100) / 100, fling: !!fling.current,
+          touches: touches.current.size, penAgoMs: Date.now() - lastPen.current
+        })
+      }
     }
     el.addEventListener('scroll', onScroll, { passive: true })
     return () => {
@@ -512,7 +585,7 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
   // Bitmaps are redrawn once a zoom settles. Until then the existing ones are stretched, as in a PDF viewer.
   useEffect(() => {
     if (zoom === renderZoom) return
-    const t = setTimeout(() => setRenderZoom(zoom), SETTLE_ZOOM_MS)
+    const t = setTimeout(() => { perfActivity('zoom.settle'); setRenderZoom(zoom) }, SETTLE_ZOOM_MS)
     return () => clearTimeout(t)
   }, [zoom, renderZoom])
 
@@ -565,16 +638,78 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
   useEffect(() => {
     if (recovered.current || !layer) return
     recovered.current = true
-    const claimed = new Set([
-      ...layer.annotations.marginNotes.flatMap((n) => n.strokeIds),
-      ...layer.annotations.targets.flatMap((t) => t.strokeIds ?? [])
-    ])
-    const orphans = layer.ink.strokes.filter((s) => s.handwriting && !claimed.has(s.id))
+    const orphans = unclaimedHandwriting(layer.annotations, layer.ink.strokes)
     if (orphans.length) {
       pending.current.push(...orphans)
       timer.current = setTimeout(() => processPendingRef.current(), RECOGNIZE_DELAY_MS)
     }
   }, [layer])
+
+  /**
+   * Undo and redo put back a whole earlier state, which can hold written strokes without the note
+   * they were grouped into a moment later. Those strokes join a note again at once.
+   */
+  const regroupAfterHistory = useCallback(() => {
+    const now = layerRef.current
+    if (!now) return
+    // Readings still running were for notes as they were before: their results must not land on the
+    // notes put back (4 Dec: a join undone 2 s later got the joined note's text 19 s after, when the
+    // maths reading of the joined note finished).
+    for (const [id, seq] of recognizeSeq.current) recognizeSeq.current.set(id, seq + 1)
+    const waiting = new Set(pending.current.map((s) => s.id))
+    const orphans = unclaimedHandwriting(now.annotations, now.ink.strokes).filter((s) => !waiting.has(s.id))
+    if (orphans.length === 0) return
+    pending.current.push(...orphans)
+    if (timer.current) clearTimeout(timer.current)
+    timer.current = setTimeout(() => processPendingRef.current(), RECOGNIZE_DELAY_MS)
+  }, [layerRef])
+  const undoWriting = useCallback(() => { undo(); regroupAfterHistory() }, [undo, regroupAfterHistory])
+  const redoWriting = useCallback(() => { redo(); regroupAfterHistory() }, [redo, regroupAfterHistory])
+
+  // Note texts an agent read from the ink (people/<id>/fixes/*.md, shared/api.ts NoteFix): applied as
+  // an ordinary edit, saved, and only then the files are deleted. The app stays the only writer of
+  // annotations.json, so they can be left while the paper is open (6 Dec: fixing readings needed
+  // the app closed, or a later save would put the old text back).
+  const layerReady = !!layer
+  const applyingFixes = useRef(false)
+  const applyNoteFixes = useCallback(async () => {
+    if (!paperId || readOnly || applyingFixes.current) return
+    applyingFixes.current = true
+    try {
+      const fixes = await window.api.listNoteFixes(paperId).catch(() => [])
+      const cur = layerRef.current
+      if (!fixes.length || !cur) return
+      const known = new Set(cur.annotations.marginNotes.map((n) => n.id))
+      const apply = fixes.filter((f) => known.has(f.noteId))
+      const missing = fixes.filter((f) => !known.has(f.noteId))
+      if (apply.length) {
+        mutate((d) => {
+          const now = new Date().toISOString()
+          for (const f of apply) {
+            const n = d.annotations.marginNotes.find((x) => x.id === f.noteId)
+            if (!n) continue
+            Object.assign(n, { text: f.text, corrected: true, pieces: undefined, alternatives: undefined, candidates: [], updatedAt: now })
+          }
+        })
+        // A reading still running for these notes must not put the old reading back.
+        for (const f of apply) recognizeSeq.current.set(f.noteId, (recognizeSeq.current.get(f.noteId) ?? 0) + 1)
+        await saved()
+      }
+      logEvent('note.fixed-outside', { notes: apply.map((f) => f.noteId), ...(missing.length ? { missing: missing.map((f) => f.noteId) } : {}) })
+      // A fix for a note that is not here (deleted meanwhile) is dropped too: it can never apply.
+      await window.api.removeNoteFixes(fixes.map((f) => f.path)).catch(() => undefined)
+    } finally {
+      applyingFixes.current = false
+    }
+  }, [paperId, readOnly, layerRef, mutate, saved])
+  useEffect(() => {
+    if (!layerReady || !entry) return
+    void applyNoteFixes()
+    const norm = entry.folder.replace(/\\/g, '/')
+    return window.api.onChange((e) => {
+      if (e.kind === 'notes' && e.folder === norm) void applyNoteFixes()
+    })
+  }, [layerReady, entry, applyNoteFixes])
 
   useEffect(() => {
     for (let i = range[0]; i <= range[1]; i++) void ensurePageData(i)
@@ -638,6 +773,7 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
       const point = focus ?? { clientX: box.left + box.width / 2, clientY: box.top + box.height / 2 }
       anchorRef.current = anchorAt(point.clientX, point.clientY)
     }
+    perfActivity('zoom')
     zoomRef.current = z
     setZoom(z)
     if (zoomLogTimer.current) clearTimeout(zoomLogTimer.current)
@@ -669,6 +805,7 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
     const onWheel = (e: WheelEvent) => {
       if (!e.ctrlKey) return
       e.preventDefault()
+      noteInteraction()
       changeZoom(zoomRef.current * (e.deltaY < 0 ? 1.1 : 1 / 1.1), { clientX: e.clientX, clientY: e.clientY })
     }
     el.addEventListener('wheel', onWheel, { passive: false })
@@ -696,9 +833,10 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
     setModelOffer({ id, noteId })
   }, [])
 
+  const mathSpanCache = useRef(new Map<string, MathInkReading>())
   const readMathInk = useCallback(async (
     strokes: Stroke[], noteId: string, stale: () => boolean, onQuick: (latex: string) => void
-  ): Promise<{ segments: MathSegment[]; lines: number; quickMs: number; first: string; check: string } | null> => {
+  ): Promise<MathInkReading | null> => {
     const started = Date.now()
     const lines = splitMathLines(strokes.map((s) => s.points)).map((idx) => idx.map((i) => strokes[i]))
     const read = async (line: Stroke[], glyph?: number): Promise<string | null> => {
@@ -787,10 +925,39 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
     const started = Date.now()
     // Maths spans start empty (shown as "…") until the maths model has read them.
     let pieces = plan.map((p) => (p.kind === 'math' ? { ...p, text: '' } : p))
-    setPieces(pieces)
     const byId = new Map(strokes.map((s) => [s.id, s]))
+    // The maths reader's own verdict (issue #11): when it spelled out words, or its two readings have
+    // little in common, the span was not maths. It goes back to the words Windows read. An unclear
+    // one is asked about (it may be a formula the model reads badly); spelled-out words are not.
+    // Your own "this is maths" always stands.
+    const apply = (k: number, res: MathInkReading, fresh: boolean): void => {
+      const verdict = mathReadingKind(res.first, res.check)
+      const ids = new Set(pieces[k].strokeIds)
+      const yours = (note.forcedKinds ?? []).some((f) => f.kind === 'math' && f.strokeIds.some((id) => ids.has(id)))
+      if (verdict !== 'maths' && !yours) {
+        if (fresh) logEvent('note.span-not-maths', { note: noteId, why: verdict, words: plan[k].text, first: res.first, check: res.check })
+        pieces = pieces.map((p, i) => (i === k ? { kind: 'text' as const, text: plan[k].text.replace(/s+/g, ' '), strokeIds: p.strokeIds, ...(verdict === 'unclear' ? { unsure: true } : {}) } : p))
+      } else {
+        pieces = pieces.map((p, i) => (i === k ? { ...p, text: segmentsToLatex(res.segments), math: res.segments, pending: false } : p))
+      }
+      setPieces(pieces)
+    }
+    // A span read before, with the same strokes, keeps its reading: only new or changed spans go to the
+    // model (4 Dec log: a 52-word note sent all its maths spans again after nearly every stroke, 15
+    // readings of 10-33 s, and the pen lagged while they ran).
+    const keyOf = (k: number) => `${noteId}|${[...pieces[k].strokeIds].sort().join(',')}`
+    const toRead: number[] = []
     for (let k = 0; k < pieces.length; k++) {
       if (pieces[k].kind !== 'math') continue
+      const known = mathSpanCache.current.get(keyOf(k))
+      if (known) apply(k, known, false)
+      else toRead.push(k)
+    }
+    setPieces(pieces)
+    // A note still being written is read again with every stroke: wait until the pen has paused, so
+    // the model is not kept busy (and the pen slowed) by readings that are overtaken at once.
+    if (toRead.length && !(await settled(MATH_SETTLE_MS, stale))) return
+    for (const k of toRead) {
       const spanStrokes = pieces[k].strokeIds.map((id) => byId.get(id)).filter((s): s is Stroke => !!s)
       const res = await readMathInk(spanStrokes, noteId, stale, (latex) => {
         // A first reading that spells out letters is probably a word: it is not shown until the check is in.
@@ -803,21 +970,10 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
         if (!stale()) keepInkText()
         return
       }
-      // The maths reader's own verdict (issue #11): when it spelled out words, or its two readings have
-      // little in common, the span was not maths. It goes back to the words Windows read. An unclear
-      // one is asked about (it may be a formula the model reads badly); spelled-out words are not.
-      // Your own "this is maths" always stands.
-      const verdict = mathReadingKind(res.first, res.check)
-      const ids = new Set(pieces[k].strokeIds)
-      const yours = (note.forcedKinds ?? []).some((f) => f.kind === 'math' && f.strokeIds.some((id) => ids.has(id)))
-      if (verdict !== 'maths' && !yours) {
-        logEvent('note.span-not-maths', { note: noteId, why: verdict, words: plan[k].text, first: res.first, check: res.check })
-        pieces = pieces.map((p, i) => (i === k ? { kind: 'text' as const, text: plan[k].text.replace(/\s+/g, ' '), strokeIds: p.strokeIds, ...(verdict === 'unclear' ? { unsure: true } : {}) } : p))
-        setPieces(pieces)
-        continue
-      }
-      pieces = pieces.map((p, i) => (i === k ? { ...p, text: segmentsToLatex(res.segments), math: res.segments, pending: false } : p))
-      setPieces(pieces)
+      const cache = mathSpanCache.current
+      cache.set(keyOf(k), res)
+      while (cache.size > MATH_CACHE_SPANS) cache.delete(cache.keys().next().value!)
+      apply(k, res, true)
     }
     // Nothing was maths after all, and nothing is left to ask: a plain note, as Windows read it.
     if (!stale() && !pieces.some((p) => p.kind === 'math' || p.unsure)) keepInkText()
@@ -843,6 +999,8 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
     const paper = new Set(vocabulary)
     const doubtful = doubtfulWords(words, candidates, (x) => paper.has(x)).filter((w) => inText.has(w.word))
     if (doubtful.length === 0 || !(await window.api.wordCheckReady())) return
+    // A second opinion can wait: only once the note has been left alone for a moment.
+    if (!(await settled(WORD_CHECK_SETTLE_MS, stale))) return
     const started = Date.now()
     const fixes = await window.api.checkWords(toRecognitionLines(strokes), doubtful, doubtful.map((w) => candidates[w.index] ?? []), vocabulary)
     logEvent('note.words-checked', { note: noteId, asked: doubtful.map((w) => w.word), fixed: fixes.map((f) => `${f.from} -> ${f.to}`), tookMs: Date.now() - started })
@@ -859,6 +1017,8 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
     }, false)
   }, [layerRef, mutate])
 
+  /** A note waiting on its maths, and what stops the wait when it is queued to be read again. */
+  const requeued = useRef(new Map<string, () => void>())
   const recognizeOne = useCallback(async (noteId: string) => {
     const current = layerRef.current
     const note = current?.annotations.marginNotes.find((n) => n.id === noteId)
@@ -921,7 +1081,14 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
       // maths is settled. Not waited for: it takes a second or two a word, and other notes come first.
       const words = result.words
       void mixed.then(() => checkDoubtfulWords(noteId, seq, strokes, words, marked.candidates, [...vocabulary])).catch(() => undefined)
-      await mixed
+      // Written into again meanwhile: its new words are read at once, not after the maths of the old
+      // version, which is out of date and stops at its next check (8 Dec: a paragraph's third line
+      // showed up 12 s late, behind the maths model reading "8th" in the first two).
+      try {
+        await Promise.race([mixed, new Promise<void>((resolve) => { requeued.current.set(noteId, resolve) })])
+      } finally {
+        requeued.current.delete(noteId)
+      }
     }
   }, [layerRef, mutate, recognizeMixed, checkDoubtfulWords, offerModel])
 
@@ -929,6 +1096,7 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
   const recognizingId = useRef('')
   const recognizeNote = useCallback(async (noteId: string) => {
     recognizeQueue.current.add(noteId)
+    requeued.current.get(noteId)?.()
     setReadingIds(new Set([...recognizeQueue.current, ...(recognizingId.current ? [recognizingId.current] : [])]))
     if (recognizing.current) return
     recognizing.current = true
@@ -1213,6 +1381,8 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
   const ctl = useRef<PageController>(null as unknown as PageController)
   const words = (page: number): Word[] => pageData.current.get(page)?.words ?? []
 
+  /** When the newest stroke was written, for the tap log (a dot or a tap is often told apart by it). */
+  const lastInkAt = () => { const st = layerRef.current?.ink.strokes; return st?.length ? Date.parse(st[st.length - 1].createdAt) : 0 }
   const handleTap = (page: number, x: number, y: number): boolean => {
     const annotations = layerRef.current?.annotations
     // A click anywhere ends a selection waiting for an action, and a rubber-band choice.
@@ -1226,39 +1396,45 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
         const noteId = linkingRef.current
         mutate((d) => attachTarget(d, noteId, target.id))
         logEvent('note.link', { note: noteId, mark: target.id, how: 'tap', via: pointerVia() })
-      } else logEvent('tap', { hit: 'empty', ends: 'linking', page, via: pointerVia() })
+      } else logEvent('tap', { hit: 'empty', ends: 'linking', page, x: Math.round(x), y: Math.round(y), sinceInkMs: Date.now() - lastInkAt(), via: pointerVia() })
       setLinking('')
       return true
     }
     const note = noteAt(page, x, y)
-    if (note) { logEvent('tap', { hit: 'note', note: note.id, page, via: pointerVia() }); setSelected(note.id); setActive(''); return true }
+    if (note) { logEvent('tap', { hit: 'note', note: note.id, page, x: Math.round(x), y: Math.round(y), sinceInkMs: Date.now() - lastInkAt(), via: pointerVia() }); setSelected(note.id); setActive(''); return true }
     const link = pageData.current.get(page)?.links.find((l) => pointInRect(l.rect, x, y))
     // A mark with enough text that is not a link: a tap on one of its links is for the link, a tap
     // elsewhere for the mark. A mark that is nearly all links: any tap opens the mark's menu, which
     // then lists its links too.
     const forLink = !!(target && link && !markLinks(words(page), pageData.current.get(page)?.links ?? [], target.rects ?? []).mostlyLinks)
-    if (target && !forLink) { logEvent('tap', { hit: 'mark', mark: target.id, page, via: pointerVia() }); setActive(target.id); setTargetMenuId(target.id); setSelected(''); return true }
+    if (target && !forLink) { logEvent('tap', { hit: 'mark', mark: target.id, page, x: Math.round(x), y: Math.round(y), sinceInkMs: Date.now() - lastInkAt(), via: pointerVia() }); setActive(target.id); setTargetMenuId(target.id); setSelected(''); return true }
     // A tap on a link asks what to do, so a citation can be previewed with a finger or the pen tip.
     if (link) {
-      logEvent('tap', { hit: link.url ? 'web link' : 'citation', page, via: pointerVia() })
+      logEvent('tap', { hit: link.url ? 'web link' : 'citation', page, x: Math.round(x), y: Math.round(y), sinceInkMs: Date.now() - lastInkAt(), via: pointerVia() })
       const wrap = scrollRef.current?.querySelector<HTMLElement>(`[data-page="${page}"]`)
       const r = wrap?.getBoundingClientRect()
       if (r) ctl.current.contextMenu(page, x, y, r.left + (x + margin) * zoomRef.current, r.top + y * zoomRef.current)
       return true
     }
     if (activeRef.current || selectedRef.current || openAnswerRef.current) {
-      logEvent('tap', { hit: 'empty', ends: 'selection', page, via: pointerVia() })
+      logEvent('tap', { hit: 'empty', ends: 'selection', page, x: Math.round(x), y: Math.round(y), sinceInkMs: Date.now() - lastInkAt(), via: pointerVia() })
       if (activeRef.current) recentActive.current = { id: activeRef.current, at: Date.now() }
       setActive('')
       setSelected('')
       setOpenAnswer(null)
       return true
     }
-    logEvent('tap', { hit: 'empty', page, via: pointerVia() })
+    logEvent('tap', { hit: 'empty', page, x: Math.round(x), y: Math.round(y), sinceInkMs: Date.now() - lastInkAt(), via: pointerVia() })
     return false
   }
 
   const eraseSnapshot = useRef(false)
+  const lastErase = useRef<{ page: number; x: number; y: number } | null>(null)
+  /** Notes the eraser has cut into: read again once, when it lifts, not on every stroke it touches. */
+  const erasedNotes = useRef(new Set<string>())
+  /** Scroll-to-frame time, logged per scroll (see latency.ts). */
+  const scrollLag = useRef(new LatencyMeter('scroll'))
+  const scrollLagEnd = useRef<ReturnType<typeof setTimeout> | null>(null)
   const removeNote = (d: Parameters<Parameters<typeof mutate>[0]>[0], noteId: string) => {
     const n = d.annotations.marginNotes.find((x) => x.id === noteId)
     if (!n) return
@@ -1710,13 +1886,25 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
       const marked = new Set((layerRef.current?.annotations.targets ?? []).flatMap((t) => t.strokeIds ?? []))
       const strokesSoFar = layerRef.current?.ink.strokes ?? []
       const [tx, ty] = points[0]
+      const hitNote = noteAt(page, tx, ty)
+      // The note being written: it got a stroke moments ago, or strokes still waiting to join it lie
+      // in its box. A short touch on it where the writing has got to is punctuation for it, not a tap
+      // that selects it; elsewhere on the note it opens the note (6 Dec log: taps meant to open a
+      // note just written, on the line above or back along the line, left dots instead).
+      const fresh = hitNote ? [
+        ...strokesSoFar.filter((s) => hitNote.strokeIds.includes(s.id) && now - Date.parse(s.createdAt) <= FRESH_NOTE_MS),
+        ...pending.current.filter((s) => s.page === page && now - Date.parse(s.createdAt) <= FRESH_NOTE_MS &&
+          s.points.some(([x, y]) => pointInRect(hitNote.box, x, y, 20)))
+      ] : []
+      const freshNote = fresh.length > 0 && atWritingFront(tx, ty, fresh)
       const touch = classifyPenTouch({
         points, page, now, linking,
         writing: strokesSoFar.filter((s) => s.page === page && !marked.has(s.id)),
         tapExtent: TAP_MAX_PIXELS / zoomRef.current, tapMs: TAP_MAX_MS, punctuationMs: PUNCTUATION_MS,
-        hitsSomething: !!noteAt(page, tx, ty) ||
+        hitsSomething: (!!hitNote && !freshNote) ||
           !!targetAt(layerRef.current?.annotations.targets ?? [], page, tx, ty) ||
           !!pageData.current.get(page)?.links.some((l) => pointInRect(l.rect, tx, ty)),
+        onFreshNote: freshNote,
         dismissing: !!selectedRef.current || !!targetMenuRef.current || !!openAnswerRef.current,
         writingMs: CONTINUE_WRITING_MS
       })
@@ -1775,13 +1963,20 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
       }
     },
     tap: (page, x, y) => { handleTap(page, x, y) },
-    eraseStart: () => { eraseSnapshot.current = true },
+    eraseStart: () => { eraseSnapshot.current = true; lastErase.current = null },
     eraseAt: (page, x, y) => {
       const current = layerRef.current
       if (!current) return
-      const radius = 5
+      // The same size on screen at any zoom, as the circle around the pen shows (was 5 pt on the
+      // page until 6 Dec: at high zoom it took the neighbouring small writing too).
+      const radius = ERASER_PIXELS / zoomRef.current
+      // From where the eraser was at the last event, so a quick sweep misses nothing in between.
+      const prev = lastErase.current?.page === page ? lastErase.current : { page, x, y }
+      lastErase.current = { page, x, y }
       const hidden = hiddenStrokes.current
-      const hitStrokes = current.ink.strokes.filter((s) => s.page === page && !hidden.has(s.id) && strokeNear(s, x, y, radius))
+      const findStart = performance.now()
+      const hitStrokes = current.ink.strokes.filter((s) => s.page === page && !hidden.has(s.id) && strokeNearPath(s, prev.x, prev.y, x, y, radius))
+      perfSection('erase.find', findStart)
       // A typed note goes whole; a typed label for handwriting can only be rubbed out while it is on show.
       const note = hitStrokes.length === 0
         ? current.annotations.marginNotes.find((n) => n.page === page && pointInRect(n.box, x, y, 2) &&
@@ -1816,7 +2011,12 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
         }
       }, undoable)
       if (giveBack) { lastLinked.current = null; setActive(giveBack) }
-      for (const id of reRecognize) void recognizeNote(id)
+      for (const id of reRecognize) erasedNotes.current.add(id)
+    },
+    eraseEnd: () => {
+      const ids = [...erasedNotes.current]
+      erasedNotes.current.clear()
+      for (const id of ids) void recognizeNote(id)
     },
     selectInk: (page, loop) => {
       const current = layerRef.current
@@ -2050,6 +2250,7 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
     touchMove: (e) => {
       const prev = touches.current.get(e.pointerId)
       if (!prev || ctl.current.isPalm()) return
+      noteInteraction()
       const el = scrollRef.current
       // When a finger writes, one finger never scrolls; two fingers do, below.
       if (touches.current.size === 1 && el && (pc || inputMode !== 'touch')) {
@@ -2089,7 +2290,8 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
       const wasOne = touches.current.size === 1 && touches.current.has(e.pointerId)
       touches.current.delete(e.pointerId)
       if (touches.current.size < 2) pinch.current = null
-      if (wasOne && !swipe.current.pinched && e.type === 'pointerup' && (pc || inputMode !== 'touch')) {
+      // A finger lifted while the pen is in use (a palm that touched down first) never sets the page moving.
+      if (wasOne && !swipe.current.pinched && e.type === 'pointerup' && (pc || inputMode !== 'touch') && !ctl.current.isPalm()) {
         const v = startFling(releaseVelocity(swipe.current.samples, e.timeStamp), swipe.current.running)
         if (v) {
           logEvent('touch.fling', { speed: Math.round(Math.hypot(...v) * 100) / 100 })
@@ -2112,6 +2314,7 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
     tap: (...a) => ctl.current.tap(...a),
     eraseStart: () => ctl.current.eraseStart(),
     eraseAt: (...a) => ctl.current.eraseAt(...a),
+    eraseEnd: () => ctl.current.eraseEnd(),
     finishRegion: (...a) => ctl.current.finishRegion(...a),
     moveNote: (...a) => ctl.current.moveNote(...a),
     setTargetRect: (...a) => ctl.current.setTargetRect(...a),
@@ -2521,7 +2724,7 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
 
   async function setStatus(status: PaperEntry['meta']['status']): Promise<void> {
     if (!entry) return
-    const read_on = status === 'read' ? new Date().toISOString().slice(0, 10) : ''
+    const read_on = finishedOn(entry.meta, status)
     onEntryChanged(await window.api.updatePaper(entry.meta.id, { status, read_on }))
   }
 
@@ -2621,8 +2824,8 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
     if (mod(e) && (key === '-' || key === '_')) { done(); changeZoom(zoomRef.current / 1.15); return }
     if (mod(e) && key === '0') { done(); fitNext(); return }
     if (isTyping(e)) return
-    if (mod(e) && key === 'z') { done(); if (e.shiftKey) redo(); else undo(); return }
-    if (mod(e) && key === 'y') { done(); redo(); return }
+    if (mod(e) && key === 'z') { done(); if (e.shiftKey) redoWriting(); else undoWriting(); return }
+    if (mod(e) && key === 'y') { done(); redoWriting(); return }
     if (!readOnly && mod(e) && key === 'n') { done(); setNewNoteTick((t) => t + 1); return }
     if (!readOnly && mod(e) && key === 'e' && selectedRef.current) { done(); setEditingNoteId(selectedRef.current); return }
     if (!readOnly && mod(e) && key === 'k' && selectedRef.current) { done(); setLinking(selectedRef.current); return }
@@ -2746,6 +2949,7 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
             <select value={entry.meta.status} data-testid="status-select" onChange={(e) => void setStatus(e.target.value as PaperEntry['meta']['status'])}>
               <option value="unread">Unread</option>
               <option value="reading">Reading</option>
+              <option value="skimmed">Skimmed</option>
               <option value="read">Read</option>
             </select>
           </label>
@@ -2818,18 +3022,18 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
               <button key={p.name} className={penSize === i ? 'on' : ''} data-testid={`pen-size-${i}`} title={`${p.name} pen`}
                 onClick={() => {
                   setPenSize(i)
-                  store(PEN_SIZE_KEY, String(i))
+                  store(PEN_SIZE_KEY, p.name)
                   logEvent('pen.size', { size: p.name.toLowerCase() })
                 }}>
-                <span className="pen-dot" style={{ width: 4 + i * 3, height: 4 + i * 3 }} />
+                <span className="pen-dot" style={{ width: 3 + i * 3, height: 3 + i * 3 }} />
               </button>
             ))}
           </div>
         )}
         {!readOnly && (
           <div className="tool-group">
-            <button disabled={!canUndo} onClick={undo} data-testid="undo">Undo</button>
-            <button disabled={!canRedo} onClick={redo} data-testid="redo">Redo</button>
+            <button disabled={!canUndo} onClick={undoWriting} data-testid="undo">Undo</button>
+            <button disabled={!canRedo} onClick={redoWriting} data-testid="redo">Redo</button>
           </div>
         )}
         {!readOnly && (!pc || hasInk) && (
@@ -2936,33 +3140,6 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
           <button className="primary" data-testid="add-preview" onClick={() => void addPreviewToLibrary()}>Add to library</button>
         </div>
       )}
-      {linkingNoteId && (
-        <div className="info-banner" data-testid="linking-banner">
-          <span>Mark some text or a region, or tap an existing mark, to link this note. Tapping anywhere else cancels.</span>
-          <button data-testid="linking-cancel" onClick={() => setLinking('')}>Cancel</button>
-        </div>
-      )}
-      {pc && pcStrip && !readOnly && (
-        <div className="pc-strip" data-testid="pc-strip">
-          <span>{sizes.length && !pageData.current.get(0)?.words.length ? 'Drag to mark an area' : 'Select text to mark it'} · Double-click the margin for a note · Right-click anything · Press ? for all keys</span>
-          <span className="spacer" />
-          <button data-testid="pc-strip-close" onClick={() => { setPcStrip(false); store(PC_STRIP_KEY, '1') }}>Got it</button>
-        </div>
-      )}
-      {penOffer && (
-        <div className="info-banner" data-testid="pen-offer">
-          <span>A pen was used. Switch to Pen mode, where you write your notes by hand?</span>
-          <span>
-            <button className="primary" data-testid="pen-offer-switch" onClick={() => { setPenOffer(false); onSwitchMode('pen') }}>Switch</button>{' '}
-            <button data-testid="pen-offer-dismiss" onClick={() => setPenOffer(false)}>Not now</button>
-          </span>
-        </div>
-      )}
-      {modelOffer && (
-        <ModelOffer id={modelOffer.id} onClose={() => setModelOffer(null)}
-          onReady={() => { const id = modelOffer.noteId; setModelOffer(null); void recognizeNote(id) }} />
-      )}
-      {recognizerProblem && <div className="warn-banner" data-testid="recognizer-problem">Your ink is saved, but it could not be turned into text: {recognizerProblem}</div>}
 
       <div className="reader-body">
         {findOpen && (
@@ -3013,6 +3190,36 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
             <button data-testid="link-back-close" title="Hide" onClick={() => setLinkBack(null)}>×</button>
           </div>
         )}
+        {/* Passing messages float over the top of the pages, so they never push the page down. */}
+        <div className="reader-floats" data-testid="reader-floats" style={findOpen ? { top: 48 } : undefined}>
+          {linkingNoteId && (
+            <div className="info-banner" data-testid="linking-banner">
+              <span>Mark some text or a region, or tap an existing mark, to link this note. Tapping anywhere else cancels.</span>
+              <button data-testid="linking-cancel" onClick={() => setLinking('')}>Cancel</button>
+            </div>
+          )}
+          {pc && pcStrip && !readOnly && (
+            <div className="pc-strip" data-testid="pc-strip">
+              <span>{sizes.length && !pageData.current.get(0)?.words.length ? 'Drag to mark an area' : 'Select text to mark it'} · Double-click the margin for a note · Right-click anything · Press ? for all keys</span>
+              <span className="spacer" />
+              <button data-testid="pc-strip-close" onClick={() => { setPcStrip(false); store(PC_STRIP_KEY, '1') }}>Got it</button>
+            </div>
+          )}
+          {penOffer && (
+            <div className="info-banner" data-testid="pen-offer">
+              <span>A pen was used. Switch to Pen mode, where you write your notes by hand?</span>
+              <span>
+                <button className="primary" data-testid="pen-offer-switch" onClick={() => { setPenOffer(false); onSwitchMode('pen') }}>Switch</button>{' '}
+                <button data-testid="pen-offer-dismiss" onClick={() => setPenOffer(false)}>Not now</button>
+              </span>
+            </div>
+          )}
+          {modelOffer && (
+            <ModelOffer id={modelOffer.id} onClose={() => setModelOffer(null)}
+              onReady={() => { const id = modelOffer.noteId; setModelOffer(null); void recognizeNote(id) }} />
+          )}
+          {recognizerProblem && <div className="warn-banner" data-testid="recognizer-problem">Your ink is saved, but it could not be turned into text: {recognizerProblem}</div>}
+        </div>
         <canvas ref={liveRef} className="live-overlay" data-testid="live-overlay" />
         <div
           className={scrollLocked ? "pages-scroll no-bar" : "pages-scroll"}
@@ -3032,7 +3239,12 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
               setInkSel(null)
             }
           }}
-          onScroll={() => {
+          onScroll={(e) => {
+            noteInteraction()
+            perfActivity('scroll')
+            scrollLag.current.input(e.timeStamp)
+            if (scrollLagEnd.current) clearTimeout(scrollLagEnd.current)
+            scrollLagEnd.current = setTimeout(() => scrollLag.current.end(), 300)
             updateRange()
             const now = currentPage()
             if (now !== pageInView) setPageInView(now)
@@ -3074,6 +3286,7 @@ export function Reader({ source, active, marginShare, inputMode, mode, typedNote
                 highlights={highlightsByPage.get(i) ?? EMPTY_HIGHLIGHTS}
                 margin={readOnly ? 0 : margin}
                 visible={i >= range[0] && i <= range[1]}
+                onScreen={i >= onScreen[0] && i <= onScreen[1]}
                 strokes={visibleByPage.get(i) ?? EMPTY_STROKES}
                 targets={targetsByPage.get(i) ?? EMPTY_TARGETS}
                 pageCount={sizes.length}

@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { promises as fs } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { guessTitle, titleSimilarity } from '../../src/main/lookup/refText'
-import { Fetcher, fromSemanticScholar, parseArxivFeed, Resolver, SerialQueue } from '../../src/main/lookup/resolve'
+import { guessTitle, titleSimilarity } from '../../src/shared/lookup/refText'
+import { Fetcher, fromSemanticScholar, parseArxivFeed, Resolver, SerialQueue } from '../../src/shared/lookup/resolve'
 import { purgeCache } from '../../src/main/cache'
 
 describe('guessTitle', () => {

@@ -1,3 +1,4 @@
+import { containerOf, moveToGroup } from './mapLogic'
 import { EdgeStatus, MapGroup, ReadingMap } from './types'
 
 export const NODE_W = 220
@@ -241,4 +242,40 @@ export function absoluteBoxes(root: LaidNode): Map<string, { x: number; y: numbe
   }
   walk(root, 0, 0)
   return out
+}
+
+type AbsBox = { x: number; y: number; width: number; height: number; leaf: boolean }
+
+const inside = (b: AbsBox, outer: AbsBox): boolean =>
+  b.x >= outer.x && b.y >= outer.y && b.x + b.width <= outer.x + outer.width && b.y + b.height <= outer.y + outer.height
+
+/**
+ * A box moved by hand, by dx and dy in map units: a paper or folded group keeps its new place, and
+ * an open group takes everything it holds along. Dropped inside another open group's box, it joins
+ * the innermost one under its middle; dropped outside its own group, it leaves it. The same rules
+ * as dragging on the computer.
+ */
+export function dropBox(map: ReadingMap, boxes: Map<string, AbsBox>, item: string, dx: number, dy: number): ReadingMap {
+  const box = boxes.get(item)
+  if (!box || (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5)) return map
+  const moving = box.leaf ? [item] : [...boxes].filter(([id, b]) => b.leaf && id !== item && inside(b, box)).map(([id]) => id)
+  const positions = { ...(map.positions ?? {}) }
+  for (const id of moving) {
+    const b = boxes.get(id)!
+    positions[id] = { x: Math.round(b.x + dx), y: Math.round(b.y + dy) }
+  }
+  let next: ReadingMap = { ...map, positions }
+  const cx = box.x + dx + box.width / 2
+  const cy = box.y + dy + box.height / 2
+  let into: string | undefined
+  let area = Infinity
+  for (const [id, b] of boxes) {
+    if (!id.startsWith('group:') || b.leaf || id === item || (!box.leaf && inside(b, box))) continue
+    if (cx >= b.x && cx <= b.x + b.width && cy >= b.y && cy <= b.y + b.height && b.width * b.height < area) {
+      into = id.slice(6)
+      area = b.width * b.height
+    }
+  }
+  if (into !== containerOf(map, item)) next = moveToGroup(next, item, into)
+  return next
 }

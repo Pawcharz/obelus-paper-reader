@@ -1,4 +1,5 @@
 import type { Answer } from './answers'
+import type { LayerSave } from './layerDelta'
 import {
   Account,
   AppSettings,
@@ -96,8 +97,19 @@ export interface RebuildResult {
 
 export type RebuildCommit = { ok: true; backup: string; entry: PaperEntry } | { ok: false; reason: string }
 
+/**
+ * A note's text as an agent read it from the ink, in `people/<id>/fixes/<anything>.md` with
+ * `about: note:<id>` and the text as the body. The app applies it as an ordinary edit and deletes
+ * the file, so nothing but the app ever writes annotations.json, open or closed.
+ */
+export interface NoteFix {
+  path: string
+  noteId: string
+  text: string
+}
+
 export type ChangeEvent =
-  /** A side note or an answer file of the paper in `folder` was added, changed or removed. */
+  /** A side note, an answer or a note fix of the paper in `folder` was added, changed or removed. */
   | { kind: 'notes'; folder: string }
   | { kind: 'papers' }
   | { kind: 'maps' }
@@ -149,10 +161,16 @@ export interface Api {
   openOriginal(id: string): Promise<void>
   addPaperById(text: string, stubOnly?: boolean): Promise<AddOutcome>
   fetchPdfForStub(id: string): Promise<AddOutcome>
+  /** Makes the PDF of an HTML report added on the phone, which waits for it (shared/addPaper.ts). */
+  makeReportPdf(id: string): Promise<AddOutcome>
   readFileBytes(path: string): Promise<Uint8Array>
 
   loadLayer(paperId: string): Promise<Layer>
-  saveLayer(paperId: string, layer: Layer): Promise<void>
+  /**
+   * Saves the notes. The ink goes whole once, then as changes against the last save (shared/layerDelta.ts);
+   * needFull asks for the whole ink again (the main process lost track, after a restart say).
+   */
+  saveLayer(paperId: string, save: LayerSave): Promise<{ needFull?: boolean } | void>
   saveRegionImage(paperId: string, targetId: string, png: Uint8Array): Promise<string>
 
   listSideNotes(paperId: string): Promise<SideNote[]>
@@ -163,6 +181,10 @@ export interface Api {
   listAnswers(paperId: string): Promise<Answer[]>
   /** Moves an answer's file to the Recycle Bin. */
   deleteAnswer(path: string): Promise<void>
+  /** Text an agent set for handwritten notes, waiting to be applied (people/<id>/fixes/*.md). */
+  listNoteFixes(paperId: string): Promise<NoteFix[]>
+  /** Deletes fix files once their text is in the notes. */
+  removeNoteFixes(paths: string[]): Promise<void>
   deletePaper(id: string): Promise<void>
 
   listRecognizers(): Promise<string[]>
@@ -179,6 +201,11 @@ export interface Api {
   recognizeMath(image: string): Promise<{ ok: boolean; latex: string; raw: string; ms: number; error?: string; missing?: boolean }>
   /** Whether maths inside notes is found and read: switched on in Settings and the maths model is there. */
   mathReady(): Promise<boolean>
+  /**
+   * The reader is erasing, dragging, scrolling or zooming: local model requests wait until it has
+   * been still for a moment, so what is on screen keeps up with the pen (main/recognition/modelGate.ts).
+   */
+  interacting(): Promise<void>
   /** The local models offered on this system (none on macOS), with their download state. */
   listModels(): Promise<ModelStatus[]>
   /** Downloads a model (only after the user said yes); resolves when it is ready or failed. */
@@ -197,6 +224,11 @@ export interface Api {
   openExternal(url: string): Promise<void>
   /** Appends to the usage log; ignored while logging is off in the settings. */
   logUsage(events: UsageEvent[]): Promise<void>
+  /**
+   * Appends to the performance log (<userData>/logs/perf-*.jsonl), always on: frame counts per activity and
+   * slow stretches with what filled them (renderer/perf.ts). The main process adds model activity.
+   */
+  logPerf(records: Array<Record<string, unknown> & { ms: number; type: string }>): Promise<void>
   usageLogFolder(): Promise<string>
   openUsageLogFolder(): Promise<void>
 

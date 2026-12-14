@@ -53,11 +53,11 @@ export class MathEngine {
   async recognize(image: string): Promise<MathResult> {
     const started = Date.now()
     try {
-      return await this.server.use(async (base) => {
+      return await this.server.use(async (base, signal) => {
         const res = await fetch(`${base}/v1/chat/completions`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+          signal: AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
           body: JSON.stringify({
             messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: image } }, { type: 'text', text: MATH_PROMPT }] }],
             temperature: 0, max_tokens: 512, chat_template_kwargs: { enable_thinking: false }

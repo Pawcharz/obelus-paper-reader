@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { adjustRegion, joinLines, outlineBlocks, outlinePath } from '../../src/shared/markShape'
+import { adjustRegion, joinLines, linkEnds, outlineBlocks, outlinePath } from '../../src/shared/markShape'
 import type { Rect } from '../../src/shared/types'
 
 describe('outlineBlocks', () => {
@@ -111,5 +111,42 @@ describe('adjustRegion', () => {
   })
   it('never gets smaller than 12 units', () => {
     expect(adjustRegion(r, 'ne', -100, 100, 600, 800)).toEqual([100, 128, 12, 12])
+  })
+})
+
+describe('linkEnds', () => {
+  // A mark that starts mid-line and runs on over three more lines of a column ending at x 500.
+  const marked: Rect[] = [[260, 100, 240, 12], [70, 114, 430, 12], [70, 128, 430, 12], [70, 142, 150, 12]]
+
+  it('leaves a multi-line mark from the end of the line nearest a note in the right margin, not from its first word', () => {
+    const note: Rect = [560, 110, 200, 30]
+    const [x1, y1, x2, y2] = linkEnds(note, marked)!
+    // The line leaves the text at the column's edge, so it crosses no words.
+    expect(x2).toBe(500)
+    expect(y2).toBe(120)
+    expect(x1).toBe(560)
+    expect(y1).toBe(120)
+  })
+
+  it('starts on the side of a handwritten note facing the mark, not across its own ink', () => {
+    // A wide note in the left margin above a caption; its box reaches past where the caption starts.
+    const note: Rect = [10, 60, 340, 70]
+    const caption: Rect[] = [[335, 160, 300, 12]]
+    const [x1, y1, x2, y2] = linkEnds(note, caption)!
+    expect([x2, y2]).toEqual([335, 166])
+    // The nearest point of the note's box: its bottom edge, right above the caption's start.
+    expect([x1, y1]).toEqual([335, 130])
+  })
+
+  it('picks the left end of a mark when the note is in the left margin', () => {
+    const note: Rect = [-150, 120, 120, 20]
+    const [x1, , x2, y2] = linkEnds(note, marked)!
+    expect(x1).toBe(-30)
+    expect(x2).toBe(70)
+    expect(y2).toBe(134)
+  })
+
+  it('draws nothing for a mark with no boxes', () => {
+    expect(linkEnds([0, 0, 10, 10], [])).toBeNull()
   })
 })

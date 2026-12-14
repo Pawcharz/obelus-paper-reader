@@ -176,7 +176,7 @@ describe('unpacking llama.cpp', () => {
     writeFileSync(join(src, 'build', 'bin', name), 'binary')
     const archive = join(tmp(), process.platform === 'win32' ? 'llama.zip' : 'llama.tar.gz')
     const tar = process.platform === 'win32' ? join(process.env.SystemRoot ?? 'C:\Windows', 'System32', 'tar.exe') : 'tar'
-    const made = spawnSync(tar, process.platform === 'win32' ? ['-a', '-cf', archive, '-C', src, 'build'] : ['-czf', archive, '-C', src, 'build'])
+    const made = spawnSync(tar, process.platform === 'win32' ? ['-a', '-cf', archive, '-C', src, 'build'] : ['-czf', archive, '-C', src, 'build'], { windowsHide: true })
     expect(made.status).toBe(0)
     const into = tmp()
     await extract(archive, into)

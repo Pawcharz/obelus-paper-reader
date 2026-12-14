@@ -3,6 +3,7 @@ import { createServer } from 'node:net'
 import { availableParallelism, constants, setPriority } from 'node:os'
 import { dirname } from 'node:path'
 import type { ServerFiles } from '../models/store'
+import { GatedServer, ModelGate, modelGate } from './modelGate'
 
 export interface LlamaServerOptions {
   /** The model's name; the server is started with it as --alias, and a running server must report it. */
@@ -15,16 +16,19 @@ export interface LlamaServerOptions {
    * Missing: a free port is picked each time the server starts, so nothing else is ever talked to.
    */
   port?: number
-  /** CPU threads. Missing: half the logical cores (about one per physical core), at least 2. */
+  /** CPU threads. Missing: see defaultThreads. */
   threads?: number
   /** Stop the server after this long without a request, to give its memory back. 0: never. */
   idleMs?: number
   /** For messages: "maths model", "handwriting model". */
   label: string
+  /** Turn-taking with the other models and the screen. Missing: the app's one gate. */
+  gate?: ModelGate
 }
 
 const START_TIMEOUT_MS = 180000
-const DEFAULT_IDLE_MS = 15 * 60 * 1000
+// A loaded model holds 2–5 GB; on a 16 GB laptop two of them pushed the system into swapping.
+const DEFAULT_IDLE_MS = 3 * 60 * 1000
 
 /** A free TCP port on 127.0.0.1. */
 export function freePort(): Promise<number> {
@@ -54,22 +58,42 @@ export async function servesModel(port: number, alias: string): Promise<boolean>
   }
 }
 
-export function defaultThreads(): number {
-  return Math.max(2, Math.floor(availableParallelism() / 2))
+/**
+ * A third of the logical cores, 2 to 4. Half of them (one per physical core) took the whole CPU
+ * from drawing on a 6-core laptop; reading is a little slower this way, and the screen stays live.
+ */
+export function defaultThreads(parallelism = availableParallelism()): number {
+  return Math.min(4, Math.max(2, Math.floor(parallelism / 3)))
 }
 
 /**
- * One llama.cpp server for one model, started on first use and kept while it is used. CPU only,
- * below-normal priority so writing and scrolling stay smooth, stopped after a while unused and
- * with the app.
+ * One llama.cpp server for one model, started on first use and kept while it is used. CPU only, at
+ * the lowest priority so drawing always comes first, one request at a time with the other models
+ * (modelGate), stopped after a few minutes unused and with the app.
  */
-export class LlamaServer {
+export class LlamaServer implements GatedServer {
   private child: ChildProcess | null = null
   private ready: Promise<string> | null = null
   private idleTimer: NodeJS.Timeout | null = null
   private busy = 0
+  private readonly gate: ModelGate
 
-  constructor(private readonly o: LlamaServerOptions) {}
+  constructor(private readonly o: LlamaServerOptions) {
+    this.gate = o.gate ?? modelGate
+    this.gate.register(this)
+  }
+
+  get name(): string {
+    return this.o.alias
+  }
+
+  loaded(): boolean {
+    return this.child !== null
+  }
+
+  inUse(): boolean {
+    return this.busy > 0
+  }
 
   private start(): Promise<string> {
     if (this.ready) return this.ready
@@ -93,7 +117,8 @@ export class LlamaServer {
       let spawnError: Error | null = null
       child.on('error', (e) => { spawnError = e })
       child.on('exit', () => { if (this.child === child) { this.child = null; this.ready = null } })
-      try { if (child.pid) setPriority(child.pid, constants.priority.PRIORITY_BELOW_NORMAL) } catch { /* not allowed: normal priority */ }
+      // Idle priority: below everything the screen needs, which "below normal" was not enough for.
+      try { if (child.pid) setPriority(child.pid, constants.priority.PRIORITY_LOW) } catch { /* not allowed: normal priority */ }
       const until = Date.now() + START_TIMEOUT_MS
       while (Date.now() < until) {
         if (spawnError) throw new Error(`The ${this.o.label} could not be started: ${(spawnError as Error).message}`)
@@ -107,8 +132,15 @@ export class LlamaServer {
     return this.ready
   }
 
-  /** Runs one request against the server (started if needed); the idle clock restarts afterwards. */
-  async use<T>(fn: (base: string) => Promise<T>): Promise<T> {
+  /**
+   * Runs one request against the server (started if needed), in turn with the other models and only
+   * while the reader is not moving anything; the idle clock restarts afterwards.
+   */
+  use<T>(fn: (base: string, signal: AbortSignal) => Promise<T>): Promise<T> {
+    return this.gate.run(this, (signal) => this.useNow((base) => fn(base, signal)))
+  }
+
+  private async useNow<T>(fn: (base: string) => Promise<T>): Promise<T> {
     this.busy++
     if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = null }
     try {

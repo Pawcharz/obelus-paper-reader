@@ -203,6 +203,20 @@ test.describe('library', () => {
       .toMatch(/^\d{4}-\d{2}-\d{2}$/)
   })
 
+  test('status changed in the library table is saved and dated, without opening the paper', async () => {
+    const entry = await addSample(run)
+    await refreshLibrary(run.page)
+    const row = run.page.getByTestId('paper-row').first()
+    const saved = async () => (await run.page.evaluate(() => window.api.listPapers())).find((p) => p.meta.id === entry.meta.id)?.meta
+    await row.getByTestId('row-status').selectOption('read')
+    await expect.poll(async () => (await saved())?.read_on).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+    await expect(row).toContainText('on ')
+    await expect(run.page.getByTestId('reader')).toHaveCount(0)
+    await row.getByTestId('row-status').selectOption('reading')
+    await expect.poll(async () => (await saved())?.status).toBe('reading')
+    expect((await saved())?.read_on).toBe('')
+  })
+
   test('a switcher holds several workspaces, each with its own papers', async () => {
     await addSample(run, 'Personal Paper')
     const other = join(run.dir, 'company')

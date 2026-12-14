@@ -11,10 +11,12 @@ describe('library order', () => {
     paper('Read long ago', 'read', '2026-10-01', '2026-10-05'),
     paper('Reading', 'reading', '2026-11-02'),
     paper('New unread', 'unread', '2026-11-10'),
-    paper('Read yesterday', 'read', '2026-10-02', '2026-11-10')
+    paper('Read yesterday', 'read', '2026-10-02', '2026-11-10'),
+    paper('Skimmed early', 'skimmed', '2026-11-05', '2026-11-12'),
+    paper('Skimmed late', 'skimmed', '2026-11-03', '2026-12-01')
   ]
-  it('puts reading first, then read, then unread, each newest first', () => {
-    expect(sortPapers(papers, 'status').map((p) => p.meta.title)).toEqual(['Reading', 'Read yesterday', 'Read long ago', 'New unread', 'Old unread'])
+  it('puts reading first, then read, then skimmed, then unread, each newest first', () => {
+    expect(sortPapers(papers, 'status').map((p) => p.meta.title)).toEqual(['Reading', 'Read yesterday', 'Read long ago', 'Skimmed late', 'Skimmed early', 'New unread', 'Old unread'])
   })
   it('sorts by other columns, and reverses', () => {
     expect(sortPapers(papers, 'title').map((p) => p.meta.title)[0]).toBe('New unread')

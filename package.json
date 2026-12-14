@@ -1,6 +1,6 @@
 {
   "name": "paper-reader",
-  "version": "0.3.3",
+  "version": "0.4.0",
   "private": true,
   "description": "A reader for research papers, pen first: margin notes, handwritten or typed, are linked to what they refer to and kept as plain files. For Windows and Linux.",
   "license": "MIT",
@@ -15,16 +15,25 @@
     "start": "electron-vite preview",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:e2e": "electron-vite build && playwright test",
+    "perf-report": "node scripts/perf-report.mjs",
+    "test:e2e": "electron-vite build --mode dev-tools && playwright test",
     "dist": "electron-vite build && electron-builder --publish never",
     "dist:win": "electron-vite build && electron-builder --win --publish never",
-    "dist:linux": "electron-vite build && electron-builder --linux --publish never"
+    "dist:linux": "electron-vite build && electron-builder --linux --publish never",
+    "mobile:dev": "vite --config vite.mobile.config.ts",
+    "mobile:build": "vite build --config vite.mobile.config.ts",
+    "android:sync": "vite build --config vite.mobile.config.ts && cap sync android",
+    "android:build": "vite build --config vite.mobile.config.ts && cap sync android && node scripts/android-gradle.mjs assembleDebug"
   },
   "dependencies": {
     "chokidar": "^6.0.0",
     "yaml": "^2.9.1"
   },
   "devDependencies": {
+    "@capacitor/android": "^9.1.1",
+    "@capacitor/app": "^9.0.2",
+    "@capacitor/cli": "^9.1.1",
+    "@capacitor/core": "^9.1.1",
     "@playwright/test": "^1.65.0",
     "@types/node": "^26.6.6",
     "@types/react": "^19.3.0",

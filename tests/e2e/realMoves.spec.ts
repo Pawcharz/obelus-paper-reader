@@ -197,7 +197,7 @@ test('a paragraph whose lines climb and overlap is read line by line, not as gar
   const note = (await notes())[0]
   if (process.env.SPLIT_DEBUG) {
     console.log('WORDS', JSON.stringify(note.candidates.map((c) => c[0])))
-    const dir = join(run.userData, 'usage-logs')
+    const dir = join(run.userData, 'logs')
     for (const f of await fs.readdir(dir).catch(() => [] as string[])) {
       const lines = (await fs.readFile(join(dir, f), 'utf8')).split('\n').filter((l) => l.includes('"note.split"'))
       console.log('SPLIT', lines.at(-1))
@@ -226,7 +226,7 @@ test('words Windows could not read get a second opinion from the handwriting mod
   // First as Windows read it, then with the checked words put in (the model has to start first).
   if (process.env.SPLIT_DEBUG) {
     await run.page.waitForTimeout(90000)
-    const dir = join(run.userData, 'usage-logs')
+    const dir = join(run.userData, 'logs')
     for (const f of await fs.readdir(dir).catch(() => [] as string[])) {
       for (const l of (await fs.readFile(join(dir, f), 'utf8')).split('\n').filter((x) => /words-checked|"note.recognized"/.test(x))) console.log('LOG', l.slice(0, 500))
     }

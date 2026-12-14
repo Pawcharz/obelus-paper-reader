@@ -30,9 +30,11 @@ Each paper is a folder: \`papers/<id>--<title>/\`.
 | \`people/<author-id>/regions/*.png\` | Pictures of figures, tables and equations the reader marked |
 | \`people/<author-id>/answers/*.md\` | Your answers and comments, each attached to one handwritten note or mark and shown on the page beside it |
 | \`people/<author-id>/notes/*.md\` | Side notes, shown in the app's right pane |
+| \`people/<author-id>/fixes/*.md\` | Corrected texts for handwritten notes the app read wrongly. The app applies each, then deletes the file |
 | \`backups/<date> …/\` | Only after a report was rebuilt from its HTML: the PDF and the notes as they were before. Old page numbers and positions; never read notes from here, and never edit or delete it |
 
-Do not edit \`annotations.json\` or \`ink.json\`: the app owns them.
+Do not edit \`annotations.json\` or \`ink.json\`: the app owns them, and while the paper is open its next
+save would undo your edit. To correct what a handwritten note says, write a fix instead (below).
 
 \`<author-id>\` is the reader's own folder. When the reader is signed in to the app with Google it is
 the one whose name starts with \`google-\`; otherwise each computer has its own. If there is a
@@ -44,6 +46,23 @@ the one whose name starts with \`google-\`; otherwise each computer has its own.
 - \`kind\` is \`note\`, \`question\` or \`drawing\`.
 - \`marginNotes[].targetIds\` points to entries in \`targets\`. A text target has \`quote.exact\`, and a region target has \`image\`.
 - \`corrected: false\` means the text came straight from handwriting recognition and may contain mistakes. \`candidates\` holds the alternatives for each word, and \`alternatives\` holds what other languages' recognizers read. If the text looks wrong, check \`alternatives\` before guessing.
+
+### Correcting a note's text
+
+When \`text\` does not match the handwriting (read the ink, or ask the reader), write one file per note
+in \`people/<author-id>/fixes/\` (make the folder if it is not there), named \`<note id>.md\`:
+
+\`\`\`markdown
+---
+about: note:m_abc123
+---
+The whole corrected text, maths in $…$, lines as the reader wrote them
+\`\`\`
+
+The body replaces the note's whole text and marks it as corrected. This is safe while the app is open:
+the app applies the fix as an ordinary edit (the reader can undo it), saves, and then deletes the file.
+A fix for a note that no longer exists is deleted too. A file still there means the paper has not been
+opened since; it is applied when it is.
 
 ### When a note has no target
 

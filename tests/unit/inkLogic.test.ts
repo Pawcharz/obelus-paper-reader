@@ -17,8 +17,11 @@ import {
   isTap,
   makeTextTarget,
   splitLines,
-  toRecognitionLines
+  toRecognitionLines,
+  notesToJoin,
+  unclaimedHandwriting
 } from '../../src/shared/inkLogic'
+import { atWritingFront, strokeNear as nearStroke, strokeNearPath } from '../../src/shared/inkLogic'
 import { InkPoint, MarginNote, Stroke } from '../../src/shared/types'
 import { Word, buildQuote, inReferenceList, looksLikeReference, referenceEntryAt, rectsForWords, wordsFromItems } from '../../src/shared/pageText'
 
@@ -257,6 +260,15 @@ describe('grouping handwriting', () => {
       const fresh = { ...word, createdAt: '2026-11-09T12:00:29.600Z' }
       expect(classifyPenTouch({ ...base, points: dotAbove, writing: [fresh], hitsSomething: true })).toBe('dot')
     })
+    it('takes a touch on the note being written as a dot, not a tap that selects it (4 Dec log)', () => {
+      // 1.6 s after the last stroke, on the note's own box: punctuation for it.
+      expect(classifyPenTouch({ ...base, points: dotAbove, writing: [word], onFreshNote: true })).toBe('dot')
+      // Far from its strokes but still inside its box, as a full stop at the end of a line.
+      expect(classifyPenTouch({ ...base, points: path([[300, 400]]), writing: [word], onFreshNote: true })).toBe('dot')
+      // A mark or a link under it still takes the tap, and linking still picks with it.
+      expect(classifyPenTouch({ ...base, points: dotAbove, writing: [word], onFreshNote: true, hitsSomething: true })).toBe('tap')
+      expect(classifyPenTouch({ ...base, points: dotAbove, writing: [word], onFreshNote: true, linking: true })).toBe('tap')
+    })
     it('treats a touch far from any writing as a tap', () => {
       expect(classifyPenTouch({ ...base, points: path([[300, 400]]), writing: [word] })).toBe('tap')
     })
@@ -420,5 +432,93 @@ describe('word positions', () => {
     const [a, b] = wordsFromItems([{ str: 'ab cd', x: 0, baseline: 10, width: 50, fontHeight: 10 }])
     expect(a.rect[2]).toBe(20)
     expect(b.rect[0]).toBe(30)
+  })
+})
+
+describe('a stroke left outside its note (4 Dec, Dreamer p. 3)', () => {
+  // "J_s V_R(s_τ even used / anywhere?": two lines of letters, the closing bracket redrawn after
+  // erasing the first one, running from line one down past line two. An undo put it back without
+  // the note it had been grouped into, so it stayed behind when the note was moved.
+  const letters: Stroke[] = []
+  for (let x = 9; x < 85; x += 5) letters.push({ ...stroke(`a${x}`, wobblyGlyph(x, 545, 9)), handwriting: true })
+  for (let x = 14; x < 45; x += 5) letters.push({ ...stroke(`b${x}`, wobblyGlyph(x, 561, 7)), handwriting: true })
+  const bracket: Stroke = { ...stroke('bracket', path([[47, 549], [50, 556], [51, 563], [50, 570], [47, 576]])), handwriting: true }
+  const note: MarginNote = {
+    id: 'n', page: 0, box: [8, 542, 78, 29], strokeIds: letters.map((s) => s.id), text: 'Js VR(s even used anywhere?',
+    candidates: [], corrected: false, kind: 'note', targetIds: [], createdAt: '', updatedAt: ''
+  }
+  const byId = new Map([...letters, bracket].map((s) => [s.id, s]))
+
+  it('finds the handwriting no note or mark holds', () => {
+    expect(unclaimedHandwriting({ marginNotes: [note], targets: [] }, [...letters, bracket]).map((s) => s.id)).toEqual(['bracket'])
+    expect(unclaimedHandwriting({ marginNotes: [note], targets: [] }, letters)).toEqual([])
+  })
+
+  it('joins it back to the note it was written in, however long ago that was', () => {
+    expect(notesToJoin([bracket], [note], (id) => byId.get(id)).map((n) => n.id)).toEqual(['n'])
+  })
+})
+
+describe('lines of a note, measured once', () => {
+  it('gives the same lines for the same strokes, and new ones once a stroke has moved', () => {
+    const top = [stroke('a', wobblyGlyph(0, 100)), stroke('b', wobblyGlyph(10, 100))]
+    const low = stroke('c', wobblyGlyph(0, 130))
+    expect(splitLines([...top, low])).toHaveLength(2)
+    expect(splitLines([...top, low])).toHaveLength(2)
+    // The same stroke moved up onto the first line: a new object, so measured again.
+    const moved = { ...low, points: wobblyGlyph(20, 100) }
+    expect(splitLines([...top, moved])).toHaveLength(1)
+    // What is handed out can be changed without spoiling what is kept.
+    splitLines([...top, low])[0].length = 0
+    expect(splitLines([...top, low]).flat()).toHaveLength(3)
+  })
+})
+
+describe('strokeNear', () => {
+  it('finds a stroke by its points and skips one whose box is far', () => {
+    const s = { id: 's', page: 0, points: [[0, 0, 0.5, 0], [10, 0, 0.5, 10], [10, 10, 0.5, 20]] as InkPoint[], color: '#000', width: 1, createdAt: '2026-12-04T00:00:00Z' } as Stroke
+    expect(nearStroke(s, 10, 12, 3)).toBe(true)
+    expect(nearStroke(s, 0, 9, 3)).toBe(false)
+    expect(nearStroke(s, 30, 30, 3)).toBe(false)
+    expect(nearStroke(s, -2, 0, 3)).toBe(true)
+  })
+})
+
+describe('strokeNearPath (eraser, 6 Dec)', () => {
+  // An L: a line from (0,0) to (10,0), then down to (10,10). Sampled sparsely, as quick strokes are.
+  const s = { id: 's', page: 0, points: [[0, 0, 0.5, 0], [10, 0, 0.5, 10], [10, 10, 0.5, 20]] as InkPoint[], color: '#000', width: 1, createdAt: '2026-12-04T00:00:00Z' } as Stroke
+  it('hits the line between two sampled points, not only the points', () => {
+    expect(strokeNearPath(s, 5, 1, 5, 1, 1.5)).toBe(true)
+    expect(nearStroke(s, 5, 1, 1.5)).toBe(false)
+  })
+  it('hits a line the eraser swept across between two events', () => {
+    expect(strokeNearPath(s, 5, -20, 5, 20, 0.5)).toBe(true)
+    expect(strokeNearPath(s, 15, -20, 15, 20, 0.5)).toBe(false)
+  })
+  it('a small reach leaves writing just beside it alone', () => {
+    expect(strokeNearPath(s, 5, 3, 5, 3, 2)).toBe(false)
+    expect(strokeNearPath(s, 5, 3, 5, 3, 3)).toBe(true)
+  })
+  it('handles a dot', () => {
+    const dot = { ...s, id: 'd', points: [[4, 4, 0.5, 0]] as InkPoint[] }
+    expect(strokeNearPath(dot, 0, 4, 10, 4, 0.5)).toBe(true)
+    expect(strokeNearPath(dot, 0, 8, 10, 8, 0.5)).toBe(false)
+  })
+})
+
+describe('atWritingFront (6 Dec log)', () => {
+  const st = (id: string, x: number, y: number, w: number, h: number, at: number): Stroke => ({
+    id, page: 0, color: '#000', width: 1, createdAt: new Date(Date.UTC(2026, 11, 6, 12, 0, at)).toISOString(),
+    points: [[x, y, 0.5, 0], [x + w, y + h, 0.5, 50]] as InkPoint[]
+  })
+  // A line written left to right at y 630-638, the last letters ending at x 386.
+  const line = [st('a', 340, 630, 8, 8, 0), st('b', 352, 630, 8, 8, 1), st('c', 366, 630, 8, 8, 2), st('d', 378, 630, 8, 8, 3)]
+  it('takes a full stop just after the last letter, and an i-dot just above it', () => {
+    expect(atWritingFront(390, 637, line)).toBe(true)
+    expect(atWritingFront(370, 625, line)).toBe(true)
+  })
+  it('leaves a touch on the line above, or back along the line, to open the note', () => {
+    expect(atWritingFront(400, 619, line)).toBe(false)
+    expect(atWritingFront(330, 634, line)).toBe(false)
   })
 })

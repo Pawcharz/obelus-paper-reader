@@ -252,12 +252,66 @@ export function isLatexSource(text: string): boolean {
   return /(^|\s)\$|\$(\s|$)/.test(text) || /\\[A-Za-z]+/.test(text) || /[_^]\{?[A-Za-z0-9]/.test(text)
 }
 
+/** A plain word in a displayed formula, such as "Representation" or "model:" in a labelled list. */
+const PROSE_WORD = /^[A-Za-z]{3,}[.,;:]?$/
+/** Names that are maths although they are letters. */
+const MATH_NAME = /^(sin|cos|tan|log|exp|max|min|arg|sup|inf|lim|det|softmax|argmax|argmin|sign|diag|var|cov)$/i
+
+/**
+ * The lines of circled maths, top to bottom, when they are clearly separate lines: groups of symbols
+ * that do not overlap in height and each run across most of the width. A fraction's numerator and
+ * denominator overlap the "=" beside them, so they stay on one line. Anything less clear stays one
+ * line, as before.
+ */
+function rowsOf(words: Word[]): Word[][] {
+  const items = words
+    .filter((w) => clean(w.text).trim() !== '')
+    .map((w) => ({ w, y0: w.rect[1] + 0.1 * w.rect[3], y1: w.rect[1] + 0.9 * w.rect[3] }))
+    .sort((a, b) => a.y0 - b.y0)
+  const bands: { y1: number; words: Word[] }[] = []
+  for (const it of items) {
+    const b = bands[bands.length - 1]
+    if (b && it.y0 < b.y1) { b.words.push(it.w); b.y1 = Math.max(b.y1, it.y1) } else bands.push({ y1: it.y1, words: [it.w] })
+  }
+  // A fraction circled on its own is numerator over denominator, not two lines.
+  if (bands.length < 2 || bareFraction(glyphsOf(words))) return [words]
+  const left =(ws: Word[]) => Math.min(...ws.map((w) => w.rect[0]))
+  const rightEdge = (ws: Word[]) => Math.max(...ws.map((w) => w.rect[0] + w.rect[2]))
+  const width = rightEdge(words) - left(words)
+  if (!bands.every((b) => rightEdge(b.words) - left(b.words) >= 0.4 * width)) return [words]
+  return bands.map((b) => b.words)
+}
+
+/** One line: plain words as \text, the rest as maths, left to right; and its leading label, if any. */
+function rowLatex(row: Word[]): { label: string; body: string } {
+  const sorted = [...row].sort((a, b) => a.rect[0] - b.rect[0])
+  const prose = (w: Word) => PROSE_WORD.test(clean(w.text)) && !MATH_NAME.test(clean(w.text).replace(/[.,;:]$/, ''))
+  // Only a line that also has maths: a line of words alone is read as before.
+  if (!sorted.some((w) => !prose(w))) return { label: '', body: balance(parse(glyphsOf(row)).replace(/\s+/g, ' ').trim()) }
+  const parts: { text: boolean; words: Word[] }[] = []
+  for (const w of sorted) {
+    const last = parts[parts.length - 1]
+    if (last && last.text === prose(w)) last.words.push(w)
+    else parts.push({ text: prose(w), words: [w] })
+  }
+  const tex = parts.map((p) => (p.text
+    ? `\\text{${p.words.map((w) => clean(w.text)).join(' ')}}`
+    : balance(parse(glyphsOf(p.words)).replace(/\s+/g, ' ').trim())))
+  if (parts.length > 1 && parts[0].text) return { label: tex[0], body: tex.slice(1).join(' ') }
+  return { label: '', body: tex.join(' ') }
+}
+
 /** LaTeX for circled maths. */
 export function wordsToLatex(words: Word[]): string {
   const text = joinLatex(words).trim()
   // The equation's number is kept apart (Target.equation), as for maths rebuilt from symbols.
   if (isLatexSource(text)) return text.replace(/^\$+|\$+$/g, '').replace(/\\tag\*?\{[^{}]*\}/g, '').trim()
-  return balance(parse(glyphsOf(words)).replace(/\s+/g, ' ').trim())
+  const rows = rowsOf(words).map(rowLatex)
+  if (rows.length === 1) return [rows[0].label, rows[0].body].filter(Boolean).join(' \\quad ')
+  // Several lines, such as a labelled list of models: one line each, labels lined up on the left.
+  const labelled = rows.some((r) => r.label)
+  const lines = rows.map((r) => (labelled ? `${r.label}${r.label ? ' \\quad ' : ''}& ${r.body}` : r.body))
+  return `\\begin{${labelled ? 'aligned' : 'gathered'}} ${lines.join(' \\\\ ')} \\end{${labelled ? 'aligned' : 'gathered'}}`
 }
 
 const STRONG = /[=+−×·÷∑∏∫∂∇√∞≤≥≈≠≡∝∈∉⊂⊆⊃∪∩∀∃→←↦⇒⇔^_|‖⟨⟩{}[\]Ͱ-Ͽ∀-⋿⟀-⟯⦀-⫿\u0000-\u001f]|[\u{1d400}-\u{1d7ff}]/u

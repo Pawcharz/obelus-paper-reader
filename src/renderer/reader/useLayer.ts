@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Layer } from '../../shared/types'
+import { perfSection } from '../perf'
+import { inkChanges, type LayerSave } from '../../shared/layerDelta'
+import type { Stroke } from '../../shared/types'
+
+interface SentInk {
+  paperId: string
+  seq: number
+  strokes: Stroke[]
+}
 
 const SAVE_DELAY_MS = 400
 const UNDO_LIMIT = 100
@@ -14,6 +23,8 @@ export interface LayerControls {
   canUndo: boolean
   canRedo: boolean
   flush: () => void
+  /** Saves now and resolves once every save so far has reached the disk. */
+  saved: () => Promise<void>
   /** While true, saving waits, so a stroke in progress is never interrupted by file work. */
   holdSaveRef: React.MutableRefObject<boolean>
   undoDepth: () => number
@@ -45,6 +56,8 @@ export function useLayer(paperId: string | null): LayerControls {
 
   const holdSaveRef = useRef(false)
   const saveChain = useRef<Promise<unknown>>(Promise.resolve())
+  /** The ink as the main process last received it, which the next save's changes are against. */
+  const sentInk = useRef<SentInk | null>(null)
 
   const flush = useCallback(() => {
     if (saveTimer.current) clearTimeout(saveTimer.current)
@@ -54,9 +67,41 @@ export function useLayer(paperId: string | null): LayerControls {
     if (dirty.current && id && snapshot) {
       dirty.current = false
       // One save at a time, so an older one can never land after a newer one.
-      saveChain.current = saveChain.current.then(() => window.api.saveLayer(id, snapshot)).catch(() => undefined)
+      // The ink goes whole only the first time; then only what changed (shared/layerDelta.ts).
+      const send = async (full: boolean): Promise<void> => {
+        const t = performance.now()
+        const prev = sentInk.current
+        let save: LayerSave
+        let next: SentInk
+        if (full || !prev || prev.paperId !== id) {
+          const seq = (prev?.seq ?? 0) + 1
+          save = { annotations: snapshot.annotations, ink: snapshot.ink, inkSeq: seq }
+          next = { paperId: id, seq, strokes: snapshot.ink.strokes }
+        } else {
+          const c = inkChanges(prev.strokes, snapshot.ink.strokes)
+          if (c.added.length === 0 && c.removed.length === 0) {
+            save = { annotations: snapshot.annotations }
+            next = prev
+          } else {
+            save = { annotations: snapshot.annotations, inkDelta: { base: prev.seq, seq: prev.seq + 1, ...c } }
+            next = { paperId: id, seq: prev.seq + 1, strokes: snapshot.ink.strokes }
+          }
+        }
+        // Sending copies what is sent on this thread: timed for the performance log.
+        const sent = window.api.saveLayer(id, save)
+        perfSection(save.ink ? 'layer.save.full' : 'layer.save', t)
+        const r = await sent
+        if (r && r.needFull) { if (!full) await send(true); return }
+        sentInk.current = next
+      }
+      saveChain.current = saveChain.current.then(() => send(false)).catch(() => undefined)
     }
   }, [])
+
+  const saved = useCallback(async () => {
+    flush()
+    await saveChain.current
+  }, [flush])
 
   const timedSave = useCallback(() => {
     if (holdSaveRef.current) saveTimer.current = setTimeout(timedSave, SAVE_DELAY_MS)
@@ -102,8 +147,10 @@ export function useLayer(paperId: string | null): LayerControls {
     (change: (draft: Layer) => void, undoable = true) => {
       const current = layerRef.current
       if (!current) return
+      const t = performance.now()
       const next = copy(current)
       change(next)
+      perfSection('layer.change', t)
       if (undoable) {
         undoStack.current.push(current)
         if (undoStack.current.length > UNDO_LIMIT) undoStack.current.shift()
@@ -147,6 +194,7 @@ export function useLayer(paperId: string | null): LayerControls {
     redo,
     canUndo: undoStack.current.length > 0,
     canRedo: redoStack.current.length > 0,
-    flush
+    flush,
+    saved
   }
 }
