@@ -27,4 +27,5 @@ const android = resolve(import.meta.dirname, '..', 'android')
 writeFileSync(join(android, 'local.properties'), `sdk.dir=${env.ANDROID_HOME.split('\\').join('/')}\n`)
 const win = process.platform === 'win32'
 const r = spawnSync(win ? `"${join(android, 'gradlew.bat')}"` : './gradlew', process.argv.slice(2), { cwd: android, env, stdio: 'inherit', shell: win })
+if (r.error) console.error(`Could not run Gradle: ${r.error.message}`)
 process.exit(r.status ?? 1)
